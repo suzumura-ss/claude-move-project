@@ -48,17 +48,17 @@ log_test() {
 
 log_pass() {
     echo -e "${GREEN}[PASS]${NC} $1"
-    ((TESTS_PASSED++))
+    ((TESTS_PASSED++)) || true  # ((0++)) returns 1 under set -e
 }
 
 log_fail() {
     echo -e "${RED}[FAIL]${NC} $1"
-    ((TESTS_FAILED++))
+    ((TESTS_FAILED++)) || true  # ((0++)) returns 1 under set -e
 }
 
 log_skip() {
     echo -e "${YELLOW}[SKIP]${NC} $1"
-    ((TESTS_SKIPPED++))
+    ((TESTS_SKIPPED++)) || true  # ((0++)) returns 1 under set -e
 }
 
 # Setup test environment
@@ -1711,7 +1711,7 @@ main() {
         # Run specific test
         local test_name="$1"
         if declare -f "$test_name" > /dev/null; then
-            run_test "$test_name"
+            run_test "$test_name" || true  # exit status comes from the summary below
         else
             echo "Error: Unknown test: $test_name"
             echo "Available tests:"
