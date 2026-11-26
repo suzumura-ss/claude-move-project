@@ -20,13 +20,22 @@ NC='\033[0m'
 TEST_DIR=""
 MOCK_CLAUDE_DIR=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SCRIPT="$SCRIPT_DIR/clamp"
+CLAMP_BIN="$SCRIPT_DIR/clamp"
+
+# Most tests build mock data with POSIX-form paths, but under Git Bash clamp
+# auto-selects Windows encoding. Tests therefore call clamp through a wrapper
+# that passes --encoding posix first (a later --encoding windows overrides it).
+WRAPPER_DIR=$(mktemp -d)
+trap 'rm -rf "$WRAPPER_DIR"' EXIT
+SCRIPT="$WRAPPER_DIR/clamp"
+printf '#!/usr/bin/env bash\nexec bash "%s" --encoding posix "$@"\n' "$CLAMP_BIN" > "$SCRIPT"
+chmod +x "$SCRIPT"
 
 # Real $HOME captured at script load (each test overrides HOME to its sandbox).
 ORIGINAL_HOME="$HOME"
 
 # Source clamp so tests can call its helpers; sourceability guard skips main().
-source "$SCRIPT"
+source "$CLAMP_BIN"
 
 # Test counters
 TESTS_PASSED=0
@@ -87,7 +96,7 @@ create_mock_project() {
     # Create encoded history folder
     local abs_path
     abs_path=$(cd "$project_path" && pwd)
-    local encoded="${abs_path//\//-}"
+    local encoded="$(encode_path "$abs_path")"
 
     mkdir -p "$MOCK_CLAUDE_DIR/projects/$encoded"
     echo '{"type":"session","data":"test"}' > "$MOCK_CLAUDE_DIR/projects/$encoded/session1.jsonl"
@@ -121,6 +130,46 @@ create_mock_windows_project() {
     # Add entry to history.jsonl with Windows-form path
     echo "{\"project\":\"$win_hist\",\"session\":\"session1\"}" \
         >> "$MOCK_CLAUDE_DIR/history.jsonl"
+}
+
+# Create a project recorded only by the "cwd" of its session JSONL, with no
+# history.jsonl entry (projects opened from the desktop app look like this).
+create_session_only_project() {
+    local project_path="$1"
+    mkdir -p "$project_path"
+    local abs_path
+    abs_path=$(cd "$project_path" && pwd)
+    local encoded
+    encoded=$(encode_path "$abs_path")
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$encoded"
+    echo "{\"type\":\"user\",\"cwd\":\"$abs_path\",\"data\":\"test\"}" \
+        > "$MOCK_CLAUDE_DIR/projects/$encoded/session1.jsonl"
+}
+
+# Create a desktop-app SSH session folder (ssh-<uuid>); its cwd is a remote path.
+create_remote_session_folder() {
+    local name="ssh-00c6079e-de60-4a46-bafa-0d912a9ec4ad"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$name"
+    echo '{"type":"user","cwd":"/home/remote/app","data":"test"}' \
+        > "$MOCK_CLAUDE_DIR/projects/$name/session1.jsonl"
+    echo "$name"
+}
+
+# clamp reads answers from /dev/tty, so feed input through a pseudo-terminal
+# (util-linux script). Returns 1 where that is unavailable (caller skips).
+run_with_tty_input() {
+    local input="$1"; shift
+    script --version 2>/dev/null | grep -q util-linux || return 1
+    local cmd
+    printf -v cmd '%q ' "$@"
+    printf '%s' "$input" | script -qec "$cmd" /dev/null 2>&1 || true
+}
+
+# Create a vanished project (old/proj) and two same-named candidates (a/proj, b/proj).
+create_broken_project_with_two_matches() {
+    create_mock_project "$TEST_DIR/old/proj"
+    rm -rf "$TEST_DIR/old"
+    mkdir -p "$TEST_DIR/a/proj" "$TEST_DIR/b/proj"
 }
 
 # Assert file exists
@@ -249,8 +298,8 @@ test_basic_move() {
     assert_exists "$dest_abs/.claude/settings.json" "Settings should be moved" || return 1
 
     # Verify history folder renamed
-    local old_encoded="${source_abs//\//-}"
-    local new_encoded="${dest_abs//\//-}"
+    local old_encoded="$(encode_path "$source_abs")"
+    local new_encoded="$(encode_path "$dest_abs")"
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_encoded" "Old history folder should be gone" || return 1
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_encoded" "New history folder should exist" || return 1
 
@@ -343,6 +392,26 @@ test_special_chars_dots() {
 
     assert_not_exists "$source_abs" "Source should be gone" || return 1
     assert_dir_exists "$dest_abs" "Destination should exist" || return 1
+}
+
+test_special_chars_underscore() {
+    # Claude Code encodes "_" as "-" in the history folder name, so the folder
+    # for /tmp/my_project is "-tmp-my-project". Moving must find and rename it.
+    create_mock_project "$TEST_DIR/my_project"
+    local source_abs="$TEST_DIR/my_project"
+    local dest_abs="$TEST_DIR/renamed_project"
+
+    "$SCRIPT" "$source_abs" "$dest_abs" -f
+
+    assert_not_exists "$source_abs" "Source should be gone" || return 1
+    assert_dir_exists "$dest_abs" "Destination should exist" || return 1
+
+    local old_encoded new_encoded
+    old_encoded=$(encode_path "$source_abs")
+    new_encoded=$(encode_path "$dest_abs")
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_encoded" "Old history folder should be gone" || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_encoded" "New history folder should exist" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_encoded/session1.jsonl" "Session should be migrated" || return 1
 }
 
 test_symlink_source() {
@@ -554,6 +623,43 @@ test_list_json() {
     fi
 }
 
+test_list_session_only_project() {
+    # A project known only from session cwd records is listed by its path
+    create_session_only_project "$TEST_DIR/desktop-project"
+    local abs
+    abs=$(cd "$TEST_DIR/desktop-project" && pwd)
+
+    local output
+    output=$("$SCRIPT" --list 2>&1) || true
+
+    if ! echo "$output" | grep -qF -- "$abs"; then
+        echo "  Expected the project path in output"
+        echo "  Output: $output"
+        return 1
+    fi
+    if echo "$output" | grep -qF -- "orphaned session"; then
+        echo "  Should not report it as an orphaned session"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_list_ignores_remote_session() {
+    # SSH session folders are not listed as orphans
+    create_mock_project "$TEST_DIR/real-project"
+    local name
+    name=$(create_remote_session_folder)
+
+    local output
+    output=$("$SCRIPT" --list 2>&1) || true
+
+    if echo "$output" | grep -qF -- "$name"; then
+        echo "  Remote session folder should not be listed"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_list_empty() {
     # No projects created — empty env
     local output
@@ -643,6 +749,36 @@ test_verify_healthy() {
     fi
 }
 
+test_verify_session_only_project_healthy() {
+    # A session whose cwd exists is not reported as orphaned, even without history
+    create_mock_project "$TEST_DIR/real-project"
+    create_session_only_project "$TEST_DIR/desktop-project"
+
+    local output
+    output=$("$SCRIPT" --verify 2>&1) || true
+
+    if ! echo "$output" | grep -q "All checks passed"; then
+        echo "  Expected all checks to pass"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_verify_ignores_remote_session() {
+    # SSH session folders are not reported as orphans
+    create_mock_project "$TEST_DIR/real-project"
+    create_remote_session_folder >/dev/null
+
+    local output
+    output=$("$SCRIPT" --verify 2>&1) || true
+
+    if ! echo "$output" | grep -q "All checks passed"; then
+        echo "  Expected all checks to pass"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_verify_broken() {
     # Create project then delete it
     create_mock_project "$TEST_DIR/verify-broken"
@@ -677,6 +813,26 @@ test_info_basic() {
     fi
 }
 
+test_info_shows_session_dates() {
+    # Newest/oldest session dates are shown (not "unknown")
+    create_mock_project "$TEST_DIR/info-project"
+    local encoded
+    encoded=$(encode_path "$(cd "$TEST_DIR/info-project" && pwd)")
+    echo '{"type":"session"}' > "$MOCK_CLAUDE_DIR/projects/$encoded/session2.jsonl"
+    touch -d "2024-01-02 03:04" "$MOCK_CLAUDE_DIR/projects/$encoded/session1.jsonl"
+    touch -d "2025-05-06 07:08" "$MOCK_CLAUDE_DIR/projects/$encoded/session2.jsonl"
+
+    local output
+    output=$("$SCRIPT" --info "$TEST_DIR/info-project" 2>&1) || true
+
+    if ! echo "$output" | grep -qF -- "Newest session: 2025-05-06 07:08" \
+        || ! echo "$output" | grep -qF -- "Oldest session: 2024-01-02 03:04"; then
+        echo "  Expected newest/oldest session dates"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_fix_explicit() {
     # Create project, simulate manual mv
     create_mock_project "$TEST_DIR/fix-before"
@@ -696,10 +852,42 @@ test_fix_explicit() {
     assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$old_abs" "History should not contain old path" || return 1
 
     # Verify session folder was renamed
-    local old_encoded="${old_abs//\//-}"
-    local new_encoded="${new_abs//\//-}"
+    local old_encoded="$(encode_path "$old_abs")"
+    local new_encoded="$(encode_path "$new_abs")"
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_encoded" "Old session folder should be gone" || return 1
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_encoded" "New session folder should exist" || return 1
+}
+
+test_fix_to_session_only_project() {
+    # --fix --to finds the old path of a manually moved project that has no history entry
+    create_session_only_project "$TEST_DIR/old/desktop-project"
+    local old_abs
+    old_abs=$(cd "$TEST_DIR/old/desktop-project" && pwd)
+    mkdir -p "$TEST_DIR/new"
+    mv "$TEST_DIR/old/desktop-project" "$TEST_DIR/new/desktop-project"
+    local new_abs
+    new_abs=$(cd "$TEST_DIR/new/desktop-project" && pwd)
+
+    "$SCRIPT" --fix --to "$TEST_DIR/new/desktop-project" -f >/dev/null 2>&1 </dev/null || true
+
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$old_abs")" "Old session folder should be gone" || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new_abs")" "New session folder should exist"
+}
+
+test_fix_to_without_history_file() {
+    # Without history.jsonl, --fix --to still finds the old path from cwd records
+    create_session_only_project "$TEST_DIR/old/desktop-project"
+    local old_abs
+    old_abs=$(cd "$TEST_DIR/old/desktop-project" && pwd)
+    rm -f "$MOCK_CLAUDE_DIR/history.jsonl"
+    mkdir -p "$TEST_DIR/new"
+    mv "$TEST_DIR/old/desktop-project" "$TEST_DIR/new/desktop-project"
+    local new_abs
+    new_abs=$(cd "$TEST_DIR/new/desktop-project" && pwd)
+
+    "$SCRIPT" --fix --to "$TEST_DIR/new/desktop-project" -f >/dev/null 2>&1 </dev/null || true
+
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new_abs")" "New session folder should exist"
 }
 
 test_fix_auto_detect() {
@@ -721,6 +909,128 @@ test_fix_auto_detect() {
     # Verify history was updated
     assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$new_abs" "History should point to new path" || return 1
     assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$old_abs" "History should not contain old path" || return 1
+}
+
+test_fix_auto_names_session_only_project() {
+    # A vanished project with no history entry is reported by its original path
+    # from cwd records, not as "(orphaned session: ...)"
+    create_session_only_project "$TEST_DIR/desktop-project"
+    local abs
+    abs=$(cd "$TEST_DIR/desktop-project" && pwd)
+    rm -rf "$TEST_DIR/desktop-project"
+
+    local output
+    output=$("$SCRIPT" --fix --dry-run 2>&1 </dev/null) || true
+
+    if ! echo "$output" | grep -qF -- "$abs"; then
+        echo "  Expected the original path in output"
+        echo "  Output: $output"
+        return 1
+    fi
+    if echo "$output" | grep -qF -- "orphaned session"; then
+        echo "  Should not report it as an orphaned session"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_fix_auto_ignores_remote_session() {
+    # SSH session folders are not treated as broken references
+    create_mock_project "$TEST_DIR/real-project"
+    local name
+    name=$(create_remote_session_folder)
+
+    local output
+    output=$("$SCRIPT" --fix --dry-run 2>&1 </dev/null) || true
+
+    if echo "$output" | grep -qF -- "$name"; then
+        echo "  Remote session folder should not be reported"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_fix_auto_rejects_non_numeric_selection() {
+    # A non-numeric selection fixes nothing (it must never reach sed as a command)
+    create_broken_project_with_two_matches
+
+    local output
+    if ! output=$(run_with_tty_input $'abc\ny' "$SCRIPT" --fix); then
+        log_skip "util-linux script is not available"
+        return 0
+    fi
+
+    if echo "$output" | grep -qF -- "Fixing:"; then
+        echo "  Non-numeric selection must not start a fix"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_fix_auto_accepts_numeric_selection() {
+    # A valid selection fixes to the chosen candidate
+    create_broken_project_with_two_matches
+    local new_abs
+    new_abs=$(cd "$TEST_DIR/b/proj" && pwd)
+
+    if ! run_with_tty_input $'2\ny' "$SCRIPT" --fix >/dev/null; then
+        log_skip "util-linux script is not available"
+        return 0
+    fi
+
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new_abs\"" "History should point to the selected match"
+}
+
+test_fix_to_rejects_non_numeric_selection() {
+    # With several old-path candidates for --fix --to, a non-numeric answer fixes nothing
+    create_mock_project "$TEST_DIR/x/proj"
+    create_mock_project "$TEST_DIR/y/proj"
+    rm -rf "$TEST_DIR/x" "$TEST_DIR/y"
+    mkdir -p "$TEST_DIR/new/proj"
+
+    local output
+    if ! output=$(run_with_tty_input $'abc\ny' "$SCRIPT" --fix --to "$TEST_DIR/new/proj"); then
+        log_skip "util-linux script is not available"
+        return 0
+    fi
+
+    if echo "$output" | grep -qF -- "Fixing:" || ! echo "$output" | grep -qF -- "Invalid selection"; then
+        echo "  Non-numeric selection must be reported as invalid, without starting a fix"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_fix_auto_cancelled_not_counted() {
+    # A fix cancelled by answering n is not counted as fixed
+    create_broken_project_with_two_matches
+
+    local output
+    if ! output=$(run_with_tty_input $'1\nn' "$SCRIPT" --fix); then
+        log_skip "util-linux script is not available"
+        return 0
+    fi
+
+    if ! echo "$output" | grep -qF -- "Fixed 0 of 1"; then
+        echo "  Expected 'Fixed 0 of 1' after cancelling"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_fix_auto_without_history_file() {
+    # --fix does not crash without history.jsonl (#10); projects come from cwd records
+    create_session_only_project "$TEST_DIR/desktop-project"
+    rm -f "$MOCK_CLAUDE_DIR/history.jsonl"
+
+    local output status=0
+    output=$("$SCRIPT" --fix --dry-run 2>&1 </dev/null) || status=$?
+
+    if [[ $status -ne 0 ]] || echo "$output" | grep -qF -- "unbound variable"; then
+        echo "  --fix should succeed without history.jsonl (status: $status)"
+        echo "  Output: $output"
+        return 1
+    fi
 }
 
 test_fix_nothing_broken() {
@@ -761,7 +1071,7 @@ test_prune_orphaned() {
     # Real project session folder should still exist
     local real_abs
     real_abs=$(cd "$TEST_DIR/real-project" && pwd)
-    local real_encoded="${real_abs//\//-}"
+    local real_encoded="$(encode_path "$real_abs")"
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$real_encoded" "Real project session should remain" || return 1
 
     # Output should mention pruning
@@ -772,6 +1082,29 @@ test_prune_orphaned() {
         echo "  Output: $output"
         return 1
     fi
+}
+
+test_prune_keeps_session_only_project() {
+    # A session whose cwd exists is not an orphan, even without a history entry
+    create_mock_project "$TEST_DIR/real-project"
+    create_session_only_project "$TEST_DIR/desktop-project"
+    local encoded
+    encoded=$(encode_path "$(cd "$TEST_DIR/desktop-project" && pwd)")
+
+    "$SCRIPT" --prune -f >/dev/null 2>&1 || true
+
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$encoded" "Session of an existing project must not be pruned"
+}
+
+test_prune_keeps_remote_session() {
+    # SSH session folders belong to a remote machine, so prune leaves them alone
+    create_mock_project "$TEST_DIR/real-project"
+    local name
+    name=$(create_remote_session_folder)
+
+    "$SCRIPT" --prune -f >/dev/null 2>&1 || true
+
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$name" "Remote (SSH) session folder must not be pruned"
 }
 
 test_prune_nothing() {
@@ -885,6 +1218,12 @@ test_encode_path_windows_deep_multi_segment() {
     PATH_ENCODING="windows"
     assert_eq "$(encode_path /d/dev/example/some-deep-project)" \
         "D--dev-example-some-deep-project"
+}
+
+test_encode_path_windows_non_alnum() {
+    # Every non-alphanumeric character becomes "-", including "_" and "." in Windows paths
+    PATH_ENCODING="windows"
+    assert_eq "$(encode_path 'D:\projects\my_app.v2')" "D--projects-my-app-v2"
 }
 
 test_encode_path_hyphen_collision_documented() {
@@ -1017,6 +1356,23 @@ test_win_list_with_real_projects() {
     fi
 }
 
+test_win_list_normalizes_git_bash_cwd() {
+    # A cwd recorded in Git Bash form (/d/projects/foo) is merged into D:/projects/foo
+    local encoded="D--projects-foo"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$encoded"
+    printf '%s\n' '{"type":"user","cwd":"/d/projects/foo"}' '{"type":"user","cwd":"D:\\projects\\foo"}' \
+        > "$MOCK_CLAUDE_DIR/projects/$encoded/session1.jsonl"
+
+    local output
+    output=$("$SCRIPT" --encoding windows --list 2>&1) || true
+
+    if ! echo "$output" | grep -qF -- "D:/projects/foo" || echo "$output" | grep -qF -- "/d/projects/foo"; then
+        echo "  Expected only the native form D:/projects/foo"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_win_verify_broken() {
     create_mock_windows_project "$TEST_DIR/broken-proj"
 
@@ -1039,6 +1395,20 @@ test_win_verify_broken() {
         echo "  Output: $output"
         return 1
     fi
+}
+
+test_win_prune_keeps_session_only_project() {
+    # A session recorded only by a Windows-form cwd ("D:\\projects\\foo") is kept if the project exists
+    create_mock_windows_project "$TEST_DIR/desktop-project"
+    : > "$MOCK_CLAUDE_DIR/history.jsonl"
+
+    PATH_ENCODING="windows"
+    local encoded
+    encoded=$(encode_path "$(get_absolute_path "$TEST_DIR/desktop-project")")
+
+    "$SCRIPT" --encoding windows --prune -f >/dev/null 2>&1 || true
+
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$encoded" "Session of an existing project must not be pruned"
 }
 
 test_win_move_basic() {
@@ -1074,6 +1444,36 @@ test_win_move_basic() {
         "Session JSONL should contain new path" || return 1
     assert_not_contains "$jsonl" "$source_hist" \
         "Session JSONL should not contain old path" || return 1
+}
+
+test_win_move_rewrites_all_path_forms() {
+    # Session JSONLs hold the same path in three forms:
+    #   "D:\\projects\\foo" (JSON-escaped) / "D:/projects/foo" / "/d/projects/foo" (Git Bash)
+    # After a move, all three are rewritten to the new path
+    if [[ ! "$(uname -s)" =~ ^(MINGW|MSYS) ]]; then
+        log_skip "Windows path forms need Git Bash (drive-letter paths)"
+        return 0
+    fi
+    create_mock_windows_project "$TEST_DIR/source-proj"
+
+    PATH_ENCODING="windows"
+    local source_win dest_win
+    source_win=$(get_absolute_path "$TEST_DIR/source-proj")   # C:/Users/.../source-proj
+    dest_win=$(get_absolute_path "$TEST_DIR/dest-proj")
+    local source_msys dest_msys
+    source_msys=$(cygpath -u "$source_win")                    # /c/Users/.../source-proj
+    dest_msys=$(cygpath -u "$dest_win")
+    local jsonl_old="$MOCK_CLAUDE_DIR/projects/$(encode_path "$source_win")/session1.jsonl"
+    echo "{\"type\":\"tool\",\"cmd\":\"cd $source_msys/src\",\"file\":\"$source_win/README.md\"}" >> "$jsonl_old"
+
+    "$SCRIPT" --encoding windows "$source_win" "$dest_win" -f >/dev/null 2>&1
+
+    local jsonl="$MOCK_CLAUDE_DIR/projects/$(encode_path "$dest_win")/session1.jsonl"
+    assert_contains "$jsonl" "$(to_history_form "$dest_win")" "Backslash form should be rewritten" || return 1
+    assert_contains "$jsonl" "$dest_win/README.md" "Forward-slash form should be rewritten" || return 1
+    assert_contains "$jsonl" "$dest_msys/src" "Git Bash form should be rewritten" || return 1
+    assert_not_contains "$jsonl" "$source_win" "Old forward-slash form should be gone" || return 1
+    assert_not_contains "$jsonl" "$source_msys" "Old Git Bash form should be gone"
 }
 
 test_win_fix_explicit() {
@@ -1161,6 +1561,27 @@ test_win_move_with_spaces() {
         "History should contain new Windows-form path (with spaces)" || return 1
 }
 
+test_win_encoding_auto_detected() {
+    # Under Git Bash (MINGW/MSYS), Windows encoding is used without --encoding
+    if [[ ! "$(uname -s)" =~ ^(MINGW|MSYS) ]]; then
+        log_skip "Auto-detection only applies under Git Bash"
+        return 0
+    fi
+    create_mock_windows_project "$TEST_DIR/proj-a"
+    PATH_ENCODING="windows"
+    local proj_a_win
+    proj_a_win=$(get_absolute_path "$TEST_DIR/proj-a")
+
+    local output
+    output=$("$CLAMP_BIN" --list 2>&1) || true
+
+    if ! echo "$output" | grep -qF -- "$proj_a_win" || echo "$output" | grep -qF -- "orphaned session"; then
+        echo "  Expected proj-a in Windows form without --encoding"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_encoding_flag_validation() {
     if ! "$SCRIPT" --encoding posix --list > /dev/null 2>&1; then
         echo "  --encoding posix should be accepted"
@@ -1201,6 +1622,7 @@ main() {
         test_special_chars_brackets
         test_special_chars_spaces
         test_special_chars_dots
+        test_special_chars_underscore
         test_symlink_source
         test_dry_run
         test_nonexistent_source
@@ -1215,19 +1637,35 @@ main() {
         # v1.2.0 tests
         test_list_basic
         test_list_json
+        test_list_session_only_project
+        test_list_ignores_remote_session
         test_list_empty
         test_list_broken_project
         test_here_mode
         test_parents_flag
         test_parents_flag_not_set
         test_verify_healthy
+        test_verify_session_only_project_healthy
+        test_verify_ignores_remote_session
         test_verify_broken
         test_info_basic
+        test_info_shows_session_dates
         test_fix_explicit
+        test_fix_to_session_only_project
+        test_fix_to_without_history_file
         test_fix_auto_detect
+        test_fix_auto_names_session_only_project
+        test_fix_auto_ignores_remote_session
+        test_fix_auto_rejects_non_numeric_selection
+        test_fix_auto_accepts_numeric_selection
+        test_fix_to_rejects_non_numeric_selection
+        test_fix_auto_cancelled_not_counted
+        test_fix_auto_without_history_file
         test_fix_nothing_broken
         # prune tests
         test_prune_orphaned
+        test_prune_keeps_session_only_project
+        test_prune_keeps_remote_session
         test_prune_nothing
         test_prune_dry_run
         # case-sensitivity tests
@@ -1239,6 +1677,7 @@ main() {
         test_encode_path_windows_backslash
         test_encode_path_windows_lowercase_drive
         test_encode_path_windows_deep_multi_segment
+        test_encode_path_windows_non_alnum
         test_encode_path_hyphen_collision_documented
         test_to_history_form_posix_identity
         test_to_history_form_windows
@@ -1255,11 +1694,15 @@ main() {
         test_encode_path_unc_documented
         # Windows mode — integration tests
         test_win_list_with_real_projects
+        test_win_list_normalizes_git_bash_cwd
         test_win_verify_broken
+        test_win_prune_keeps_session_only_project
         test_win_move_basic
+        test_win_move_rewrites_all_path_forms
         test_win_fix_explicit
         test_win_fix_auto_find_no_posix_leak
         test_win_move_with_spaces
+        test_win_encoding_auto_detected
         test_encoding_flag_validation
     )
 

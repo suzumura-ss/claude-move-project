@@ -51,7 +51,8 @@ JSON_OUTPUT=false
 HERE_MODE=false
 FIX_FROM=""
 FIX_TO=""
-PATH_ENCODING="posix"  # posix | windows; set via --encoding
+FIX_APPLIED=false
+PATH_ENCODING=""  # posix | windows; set via --encoding, else detected in main()
 
 log_info() {
     echo -e "${BLUE}[INFO]${NC} $1"
@@ -112,7 +113,8 @@ Options:
   --json              Output in JSON format (for --list)
   --from <path>       Original path (for --fix)
   --to <path>         New path (for --fix)
-  --encoding <mode>   Path-encoding scheme: posix (default) or windows
+  --encoding <mode>   Path-encoding scheme: posix or windows
+                      (default: windows under Git Bash/MSYS, otherwise posix)
   -v, --verbose       Show detailed output
   -h, --help          Show this help message
   --version           Show version
@@ -149,21 +151,23 @@ What gets migrated:
 EOF
 }
 
+# Git Bash / MSYS runs on Windows, where Claude Code records native paths (D:\foo).
+detect_path_encoding() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*) echo "windows" ;;
+        *) echo "posix" ;;
+    esac
+}
+
 # Convert path to Claude's encoded format.
+# Claude Code replaces every character that is not a letter or digit with "-",
+# not just "/" (e.g. /path/to/my_dir.v2 -> -path-to-my-dir-v2, D:\foo -> D--foo).
 encode_path() {
     local path="$1"
     if [[ "$PATH_ENCODING" == "windows" ]]; then
-        # Normalize Git Bash mounted-drive form (/d/foo) to native (D:/foo)
-        if [[ "$path" =~ ^/([a-zA-Z])/(.*)$ ]]; then
-            local drive
-            drive=$(echo "${BASH_REMATCH[1]}" | tr '[:lower:]' '[:upper:]')
-            path="${drive}:/${BASH_REMATCH[2]}"
-        fi
-        # Claude on Windows encodes : and \ to -, then / to -
-        path="${path//:/-}"
-        path="${path//\\/-}"
+        path=$(to_native_form "$path")
     fi
-    echo "${path//\//-}"
+    echo "${path//[^A-Za-z0-9]/-}"
 }
 
 # Convert a filesystem-form path to history.jsonl form.
@@ -172,6 +176,28 @@ to_history_form() {
     if [[ "$PATH_ENCODING" == "windows" ]]; then
         local bs='\\\\'
         path="${path//\//$bs}"
+    fi
+    echo "$path"
+}
+
+# Convert a Git Bash mounted-drive path (/d/foo) to native Windows form (D:/foo).
+to_native_form() {
+    local path="$1"
+    if [[ "$path" =~ ^/([a-zA-Z])/(.*)$ ]]; then
+        local drive
+        drive=$(echo "${BASH_REMATCH[1]}" | tr '[:lower:]' '[:upper:]')
+        path="${drive}:/${BASH_REMATCH[2]}"
+    fi
+    echo "$path"
+}
+
+# Inverse of to_native_form.
+to_msys_form() {
+    local path="$1"
+    if [[ "$path" =~ ^([a-zA-Z]):/(.*)$ ]]; then
+        local drive
+        drive=$(echo "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')
+        path="/${drive}/${BASH_REMATCH[2]}"
     fi
     echo "$path"
 }
@@ -210,12 +236,7 @@ get_absolute_path() {
         fi
     fi
     if [[ "$PATH_ENCODING" == "windows" ]]; then
-        # Rewrite forward-slash paths to match format in history.jsonl.
-        if [[ "$resolved" =~ ^/([a-zA-Z])/(.*)$ ]]; then
-            local drive
-            drive=$(echo "${BASH_REMATCH[1]}" | tr '[:lower:]' '[:upper:]')
-            resolved="${drive}:/${BASH_REMATCH[2]}"
-        fi
+        resolved=$(to_native_form "$resolved")
     fi
     echo "$resolved"
 }
@@ -289,12 +310,20 @@ rewrite_paths_in_session_jsonls() {
     local dir="$1" old_fs="$2" new_fs="$3"
     [[ -d "$dir" ]] || return 0
     [[ "$old_fs" == "$new_fs" ]] && return 0
-    local old_escaped new_escaped
-    old_escaped=$(escape_for_sed "$(to_history_form "$old_fs")")
-    new_escaped=$(escape_for_sed "$(to_history_form "$new_fs")")
+    # Transcripts written on Windows hold the same path in three forms:
+    # history form (D:\\foo, JSON-escaped), D:/foo, and Git Bash form (/d/foo).
+    local -a forms=(to_history_form)
+    if [[ "$PATH_ENCODING" == "windows" ]]; then
+        forms+=(echo to_msys_form)
+    fi
+    local -a sed_args=()
+    local form
+    for form in "${forms[@]}"; do
+        sed_args+=(-e "s|$(escape_for_sed "$("$form" "$old_fs")")|$(escape_for_sed "$("$form" "$new_fs")")|g")
+    done
     find "$dir" -name "*.jsonl" -type f | while read -r jsonl_file; do
         log_verbose "Rewriting paths in: $jsonl_file"
-        _sed_inplace "s|$old_escaped|$new_escaped|g" "$jsonl_file"
+        _sed_inplace "${sed_args[@]}" "$jsonl_file"
     done
 }
 
@@ -1453,40 +1482,85 @@ _extract_history_projects() {
         done | sort -u || true
 }
 
+# Extract project paths recorded in session folders, normalized to filesystem form.
+# Projects opened outside the CLI (e.g. the desktop app) have no history.jsonl
+# entry, so the "cwd" field of the session JSONLs is the only record of the path.
+# A session folder's project is the cwd whose encoded form equals the folder name
+# (other cwd values are subdirectories the session cd'ed into).
+_extract_session_projects() {
+    [[ -d "$PROJECTS_DIR" ]] || return 0
+    local session_dir encoded cwd path
+    for session_dir in "$PROJECTS_DIR"/*/; do
+        [[ -d "$session_dir" ]] || continue
+        encoded=$(basename "$session_dir")
+        while IFS= read -r cwd; do
+            path="${cwd#\"cwd\":\"}"
+            path=$(from_history_form "${path%\"}")
+            if [[ "$PATH_ENCODING" == "windows" ]]; then
+                # Sessions run from Git Bash record cwd as /d/foo
+                path=$(to_native_form "$path")
+            fi
+            if [[ "$(encode_path "$path")" == "$encoded" ]]; then
+                echo "$path"
+                break
+            fi
+        done < <(find "$session_dir" -maxdepth 1 -name "*.jsonl" -type f \
+                    -exec grep -h -o -m 50 '"cwd":"[^"]*"' {} + 2>/dev/null | sort -u)
+    done
+}
+
+# Session folders of the desktop app's SSH sessions are named ssh-<uuid>.
+# They hold transcripts of a remote machine's project (cwd is a remote path),
+# so they are never orphans of a local project. Encoded local paths cannot
+# take this form: they start with "-" (POSIX) or "<drive>--" (Windows).
+_is_remote_session_folder() {
+    [[ "$1" =~ ^ssh-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+}
+
+# Encode each line of a newline-separated path list (empty lines skipped).
+_encode_paths() {
+    local p
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && encode_path "$p"
+    done <<< "$1"
+    return 0
+}
+
+# All known project paths: history.jsonl entries plus session cwd records.
+_extract_known_projects() {
+    { _extract_history_projects; _extract_session_projects; } | sort -u
+}
+
 # Execute list operation
 execute_list() {
     # Collect all known project paths from history.jsonl and session folders
     local projects=""
     local seen=""
 
-    # Source 1: Parse history.jsonl for project paths
-    local hist_projects
-    hist_projects=$(_extract_history_projects)
-    if [[ -n "$hist_projects" ]]; then
+    # Source 1: Project paths from history.jsonl and session cwd records
+    local known_projects
+    known_projects=$(_extract_known_projects)
+    if [[ -n "$known_projects" ]]; then
         while IFS= read -r proj_path; do
             if [[ -n "$proj_path" ]] && ! _list_has "$seen" "$proj_path"; then
                 projects="${projects}${projects:+$'\n'}${proj_path}"
                 seen="${seen}${seen:+$'\n'}${proj_path}"
             fi
-        done <<< "$hist_projects"
+        done <<< "$known_projects"
     fi
 
     # Source 2: Scan session folders for any not matching a history entry
     # Note: We can't reliably decode encoded paths (hyphens in names collide),
     # so we check if any known project encodes to each session folder
-    local known_encoded=""
-    if [[ -n "$seen" ]]; then
-        while IFS= read -r kp; do
-            [[ -z "$kp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$kp")"
-        done <<< "$seen"
-    fi
+    local known_encoded
+    known_encoded=$(_encode_paths "$seen")
 
     if [[ -d "$PROJECTS_DIR" ]]; then
         for session_dir in "$PROJECTS_DIR"/*/; do
             [[ -d "$session_dir" ]] || continue
             local encoded
             encoded=$(basename "$session_dir")
+            _is_remote_session_folder "$encoded" && continue
             if ! _list_has "$known_encoded" "$encoded"; then
                 local label="(orphaned session: $encoded)"
                 projects="${projects}${projects:+$'\n'}${label}"
@@ -1634,15 +1708,13 @@ execute_verify() {
     echo ""
 
     # Check 2: Orphaned session folders (no matching project on disk)
-    # Build a list of all encoded paths that map to known history projects
+    # Build a list of all encoded paths that map to known projects
+    # (history.jsonl entries and session cwd records)
     log_info "Checking session folders..."
-    local known_encoded=""
-    if [[ -n "$unique_projects" ]]; then
-        while IFS= read -r pp; do
-            [[ -z "$pp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$pp")"
-        done <<< "$unique_projects"
-    fi
+    local known_projects
+    known_projects=$(_extract_known_projects)
+    local known_encoded
+    known_encoded=$(_encode_paths "$known_projects")
 
     local orphaned_sessions=""
     local orphaned_count=0
@@ -1651,6 +1723,7 @@ execute_verify() {
             [[ -d "$session_dir" ]] || continue
             local encoded
             encoded=$(basename "$session_dir")
+            _is_remote_session_folder "$encoded" && continue
             # A session folder is orphaned if no project in history encodes to it
             # AND no project directory on disk encodes to it
             local has_match=false
@@ -1722,17 +1795,12 @@ execute_prune() {
     echo "========================="
     echo ""
 
-    # Build known encoded paths from history.jsonl
+    # Build known encoded paths from history.jsonl and session cwd records
     local unique_projects=""
-    unique_projects=$(_extract_history_projects)
+    unique_projects=$(_extract_known_projects)
 
-    local known_encoded=""
-    if [[ -n "$unique_projects" ]]; then
-        while IFS= read -r pp; do
-            [[ -z "$pp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$pp")"
-        done <<< "$unique_projects"
-    fi
+    local known_encoded
+    known_encoded=$(_encode_paths "$unique_projects")
 
     # Find orphaned session folders
     local orphaned=""
@@ -1742,6 +1810,7 @@ execute_prune() {
             [[ -d "$session_dir" ]] || continue
             local encoded
             encoded=$(basename "$session_dir")
+            _is_remote_session_folder "$encoded" && continue
             if ! _list_has "$known_encoded" "$encoded"; then
                 orphaned="${orphaned}${orphaned:+$'\n'}${encoded}"
                 ((orphaned_count++)) || true
@@ -1852,9 +1921,14 @@ execute_info() {
         echo "  Size: $session_size"
 
         # Show newest and oldest session
-        local newest oldest
-        newest=$(find "$PROJECTS_DIR/$encoded" -name "*.jsonl" -type f -exec stat -f "%m %N" {} \; 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
-        oldest=$(find "$PROJECTS_DIR/$encoded" -name "*.jsonl" -type f -exec stat -f "%m %N" {} \; 2>/dev/null | sort -n | head -1 | cut -d' ' -f2-)
+        # "<epoch> <path>" per session file (stat flags differ between macOS and GNU)
+        local by_mtime newest oldest
+        by_mtime=$(find "$PROJECTS_DIR/$encoded" -name "*.jsonl" -type f 2>/dev/null | \
+            while IFS= read -r f; do
+                echo "$(get_last_modified_epoch "$f") $f"
+            done | sort -n)
+        newest=$(echo "$by_mtime" | tail -1 | cut -d' ' -f2-)
+        oldest=$(echo "$by_mtime" | head -1 | cut -d' ' -f2-)
 
         if [[ -n "$newest" ]]; then
             echo "  Newest session: $(get_last_modified "$newest")"
@@ -1877,6 +1951,12 @@ execute_info() {
     fi
 }
 
+# True if $1 is a menu number between 1 and $2.
+# (The answer is passed to `sed -n "<n>p"`, so anything else must be rejected.)
+_is_selection_in_range() {
+    [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= $2 ))
+}
+
 # Execute fix operation
 execute_fix() {
     echo ""
@@ -1897,9 +1977,12 @@ execute_fix() {
 }
 
 # Fix with explicit --from and --to paths
+# Sets FIX_APPLIED=true only when the fix was actually applied
+# (not when cancelled, in dry-run, or when there was nothing to fix).
 execute_fix_explicit() {
     local old_path="$1"
     local new_path="$2"
+    FIX_APPLIED=false
     local old_encoded
     local new_encoded
     old_encoded=$(encode_path "$old_path")
@@ -1984,6 +2067,7 @@ execute_fix_explicit() {
     fi
 
     echo ""
+    FIX_APPLIED=true
     log_success "Fix complete!"
     echo ""
     echo "Resume your session with:"
@@ -2004,23 +2088,21 @@ execute_fix_detect_old() {
     local candidate_count=0
     local seen=""
 
-    if [[ -f "$HISTORY_FILE" ]]; then
-        local unique_projects
-        unique_projects=$(_extract_history_projects)
-        if [[ -n "$unique_projects" ]]; then
-            while IFS= read -r proj_path; do
-                [[ -z "$proj_path" ]] && continue
-                if [[ ! -d "$proj_path" ]]; then
-                    local old_name
-                    old_name=$(basename "$proj_path")
-                    if [[ "$old_name" == "$new_name" ]] && ! _list_has "$seen" "$proj_path"; then
-                        candidates="${candidates}${candidates:+$'\n'}${proj_path}"
-                        seen="${seen}${seen:+$'\n'}${proj_path}"
-                        ((candidate_count++)) || true
-                    fi
+    local unique_projects
+    unique_projects=$(_extract_known_projects)
+    if [[ -n "$unique_projects" ]]; then
+        while IFS= read -r proj_path; do
+            [[ -z "$proj_path" ]] && continue
+            if [[ ! -d "$proj_path" ]]; then
+                local old_name
+                old_name=$(basename "$proj_path")
+                if [[ "$old_name" == "$new_name" ]] && ! _list_has "$seen" "$proj_path"; then
+                    candidates="${candidates}${candidates:+$'\n'}${proj_path}"
+                    seen="${seen}${seen:+$'\n'}${proj_path}"
+                    ((candidate_count++)) || true
                 fi
-            done <<< "$unique_projects"
-        fi
+            fi
+        done <<< "$unique_projects"
     fi
 
     if [[ $candidate_count -eq 0 ]]; then
@@ -2049,9 +2131,10 @@ execute_fix_detect_old() {
             execute_fix_explicit "$first_candidate" "$new_path"
         else
             prompt_read "Select which to fix (1-$candidate_count): " -r
-            local idx=$((REPLY))
-            local selected
-            selected=$(echo "$candidates" | sed -n "${idx}p")
+            local selected=""
+            if _is_selection_in_range "$REPLY" "$candidate_count"; then
+                selected=$(echo "$candidates" | sed -n "${REPLY}p")
+            fi
             if [[ -n "$selected" ]]; then
                 execute_fix_explicit "$selected" "$new_path"
             else
@@ -2072,36 +2155,29 @@ execute_fix_auto() {
     local broken_count=0
     local seen=""
 
-    if [[ -f "$HISTORY_FILE" ]]; then
-        local unique_projects
-        unique_projects=$(_extract_history_projects)
-        if [[ -n "$unique_projects" ]]; then
-            while IFS= read -r proj_path; do
-                [[ -z "$proj_path" ]] && continue
-                if [[ ! -d "$proj_path" ]] && ! _list_has "$seen" "$proj_path"; then
-                    seen="${seen}${seen:+$'\n'}${proj_path}"
-                    broken_paths="${broken_paths}${broken_paths:+$'\n'}${proj_path}"
-                    ((broken_count++)) || true
-                fi
-            done <<< "$unique_projects"
-        fi
-    fi
-
-    # Also check orphaned session folders (ones not matching any history entry)
-    # Build known encoded paths from history
-    local known_encoded=""
+    local unique_projects
+    unique_projects=$(_extract_known_projects)
     if [[ -n "$unique_projects" ]]; then
-        while IFS= read -r kp; do
-            [[ -z "$kp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$kp")"
+        while IFS= read -r proj_path; do
+            [[ -z "$proj_path" ]] && continue
+            if [[ ! -d "$proj_path" ]] && ! _list_has "$seen" "$proj_path"; then
+                seen="${seen}${seen:+$'\n'}${proj_path}"
+                broken_paths="${broken_paths}${broken_paths:+$'\n'}${proj_path}"
+                ((broken_count++)) || true
+            fi
         done <<< "$unique_projects"
     fi
+
+    # Also check orphaned session folders (ones not matching any known project)
+    local known_encoded
+    known_encoded=$(_encode_paths "$unique_projects")
 
     if [[ -d "$PROJECTS_DIR" ]]; then
         for session_dir in "$PROJECTS_DIR"/*/; do
             [[ -d "$session_dir" ]] || continue
             local encoded
             encoded=$(basename "$session_dir")
+            _is_remote_session_folder "$encoded" && continue
             # Only flag as orphaned if no history entry maps to this folder
             if ! _list_has "$known_encoded" "$encoded" && ! _list_has "$seen" "(orphaned:$encoded)"; then
                 seen="${seen}${seen:+$'\n'}(orphaned:$encoded)"
@@ -2169,13 +2245,13 @@ execute_fix_auto() {
                 echo "    Would fix: $bp → $single_match"
             elif [[ "$FORCE" == true ]]; then
                 execute_fix_explicit "$bp" "$single_match"
-                ((fixed++)) || true
+                if [[ "$FIX_APPLIED" == true ]]; then ((fixed++)) || true; fi
             else
                 prompt_read "    Fix $bp → $single_match? [y/N] " -n 1 -r
                 echo ""
                 if [[ $REPLY =~ ^[Yy]$ ]]; then
                     execute_fix_explicit "$bp" "$single_match"
-                    ((fixed++)) || true
+                    if [[ "$FIX_APPLIED" == true ]]; then ((fixed++)) || true; fi
                 fi
             fi
         else
@@ -2188,12 +2264,12 @@ execute_fix_auto() {
             done <<< "$matches"
             if [[ "$DRY_RUN" != true && "$FORCE" != true ]]; then
                 prompt_read "    Select match (1-$match_count, or Enter to skip): " -r
-                if [[ -n "$REPLY" ]]; then
+                if _is_selection_in_range "$REPLY" "$match_count"; then
                     local selected
                     selected=$(echo "$matches" | sed -n "${REPLY}p")
                     if [[ -n "$selected" ]]; then
                         execute_fix_explicit "$bp" "$selected"
-                        ((fixed++)) || true
+                        if [[ "$FIX_APPLIED" == true ]]; then ((fixed++)) || true; fi
                     fi
                 fi
             fi
@@ -2246,6 +2322,9 @@ main() {
         exit 0
     fi
     parse_args "$@"
+    if [[ -z "$PATH_ENCODING" ]]; then
+        PATH_ENCODING=$(detect_path_encoding)
+    fi
     if [[ "$PATH_ENCODING" == "windows" ]]; then
         # Normalize CLAUDE_DIR etc for consistent display.
         CLAUDE_DIR=$(get_absolute_path "$CLAUDE_DIR")

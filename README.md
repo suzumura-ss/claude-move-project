@@ -273,6 +273,10 @@ This script requires a bash environment. Windows users can run it using:
 2. Open Git Bash
 3. Navigate to your project and run the script
 
+Under Git Bash, clamp detects Windows and handles the paths Claude Code for Windows records (`D:\projects\foo`, session folder `D--projects-foo`). Paths can be given as `/d/projects/foo` or `D:/projects/foo`. Use `--encoding posix` or `--encoding windows` to override the detection.
+
+Note: WSL and Windows keep separate `~/.claude` directories. Run clamp in the environment where you use Claude Code.
+
 ## Disclaimer
 
 **USE AT YOUR OWN RISK**
