@@ -26,11 +26,21 @@ mise use -g "github:suzumura-ss/claude-move-project[asset_pattern=clamp,format=r
   brew uninstall wsagency/tap/clamp; brew untap wsagency/tap
   ```
 
-- 公開されたばかりのリリースは、mise の既定の `minimum_release_age` でしばらく一覧に出ないことがある。すぐ入れたいときはバージョンを明示する。
+- 公開されたばかりのリリースは、すぐには `mise upgrade` に出てこない。理由は 2 つある。
+  - mise の既定の `minimum_release_age` で、公開直後のリリースがしばらく隠される。
+  - mise は GitHub API の応答をキャッシュしていて、リリース前の一覧を使い続ける。`mise cache clear <ツール>` では消えない（消えるのはバージョン一覧のキャッシュだけで、API の応答は `~/.cache/mise/github/` に残る）。
+
+  時間が経てば `mise upgrade` だけで上がる。すぐ上げたいときは、この fork の分の API キャッシュを消してから、待ち時間を 0 にして上げる（設定の `version = "latest"` はそのまま）。
 
   ```bash
-  mise use -g "github:suzumura-ss/claude-move-project[asset_pattern=clamp,format=raw,bin=clamp]@<バージョン>"
+  rm -f ~/.cache/mise/github/https-api-github-com-suzumura-ss-claude-move-project-*
   ```
+
+  ```bash
+  mise upgrade "github:suzumura-ss/claude-move-project" --minimum-release-age 0
+  ```
+
+  `mise use -g "...@<バージョン>"` でも入るが、設定がそのバージョンに固定され、以後 `mise upgrade` で上がらなくなる。
 
 ### Windows（Git Bash）
 
@@ -109,7 +119,7 @@ cd claude-move-project && git remote add origin https://github.com/wsagency/clau
    gh run list -R suzumura-ss/claude-move-project --workflow release.yml --limit 1
    ```
 
-4. 各端末で更新する（[入れる・更新する](#入れる更新する)）。
+4. 各端末で更新する（[入れる・更新する](#入れる更新する)）。mise はリリース直後だと上がらないので、すぐ上げるときは [mise の注意](#macos--linux--wslmise) の手順で上げる。
 
 ## 本家の更新を取り込む
 
