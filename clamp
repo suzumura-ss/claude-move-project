@@ -1714,34 +1714,33 @@ execute_verify() {
     echo ""
 
     local issues=0
-    local unique_projects=""
+    local known_projects=""
 
-    # Check 1: History entries pointing to non-existent paths
-    log_info "Checking history.jsonl entries..."
+    # Check 1: Known projects (history.jsonl entries and session cwd records)
+    # pointing to non-existent paths
+    log_info "Checking project references..."
     local broken_history=""
     local broken_count=0
-    if [[ -f "$HISTORY_FILE" ]]; then
-        unique_projects=$(_extract_history_projects)
-        if [[ -n "$unique_projects" ]]; then
-            while IFS= read -r proj_path; do
-                [[ -z "$proj_path" ]] && continue
-                if [[ ! -d "$proj_path" ]]; then
-                    broken_history="${broken_history}${broken_history:+$'\n'}${proj_path}"
-                    ((broken_count++)) || true
-                fi
-            done <<< "$unique_projects"
-        fi
+    known_projects=$(_extract_known_projects)
+    if [[ -n "$known_projects" ]]; then
+        while IFS= read -r proj_path; do
+            [[ -z "$proj_path" ]] && continue
+            if [[ ! -d "$proj_path" ]]; then
+                broken_history="${broken_history}${broken_history:+$'\n'}${proj_path}"
+                ((broken_count++)) || true
+            fi
+        done <<< "$known_projects"
     fi
 
     if [[ $broken_count -gt 0 ]]; then
-        echo -e "  ${RED}Found $broken_count broken history reference(s):${NC}"
+        echo -e "  ${RED}Found $broken_count broken project reference(s):${NC}"
         while IFS= read -r bp; do
             [[ -z "$bp" ]] && continue
             echo -e "    ${RED}✗${NC} $bp"
         done <<< "$broken_history"
         issues=$((issues + broken_count))
     else
-        echo -e "  ${GREEN}✓${NC} All history references are valid"
+        echo -e "  ${GREEN}✓${NC} All project references are valid"
     fi
     echo ""
 
@@ -1749,8 +1748,6 @@ execute_verify() {
     # Build a list of all encoded paths that map to known projects
     # (history.jsonl entries and session cwd records)
     log_info "Checking session folders..."
-    local known_projects
-    known_projects=$(_extract_known_projects)
     local known_encoded
     known_encoded=$(_encode_paths "$known_projects")
 
@@ -1823,6 +1820,10 @@ execute_verify() {
     else
         echo -e "${YELLOW}Found $issues issue(s).${NC}"
         echo "Run 'clamp --fix' to attempt automatic repair."
+        if [[ $broken_count -gt 0 ]]; then
+            echo "If a project folder was deleted on purpose, run 'clamp --remove <path>'"
+            echo "to discard its session data and history entries."
+        fi
     fi
 }
 

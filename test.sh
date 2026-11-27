@@ -854,10 +854,57 @@ test_verify_broken() {
     local output
     output=$("$SCRIPT" --verify 2>&1)
 
-    if echo "$output" | grep -q "broken history reference"; then
+    if echo "$output" | grep -q "broken project reference"; then
         return 0
     else
-        echo "  Expected broken history reference"
+        echo "  Expected broken project reference"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_verify_broken_suggests_remove() {
+    # For a project whose folder is gone, verify also points to --remove (not only --fix)
+    create_mock_project "$TEST_DIR/verify-broken"
+    rm -rf "$TEST_DIR/verify-broken"
+
+    local output
+    output=$("$SCRIPT" --verify 2>&1) || true
+
+    if ! echo "$output" | grep -qF -- "clamp --fix" || ! echo "$output" | grep -qF -- "clamp --remove"; then
+        echo "  Expected hints for both --fix and --remove"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_verify_healthy_no_remove_hint() {
+    # A healthy setup shows no repair hints
+    create_mock_project "$TEST_DIR/healthy-project"
+
+    local output
+    output=$("$SCRIPT" --verify 2>&1) || true
+
+    if echo "$output" | grep -qF -- "clamp --remove"; then
+        echo "  Healthy verify should not suggest --remove"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_verify_reports_missing_session_only_project() {
+    # A deleted project known only from session cwd records is reported as broken,
+    # with the --remove hint (it has no history.jsonl entry to flag it)
+    create_session_only_project "$TEST_DIR/desktop-project"
+    local abs
+    abs=$(cd "$TEST_DIR/desktop-project" && pwd)
+    rm -rf "$TEST_DIR/desktop-project"
+
+    local output
+    output=$("$SCRIPT" --verify 2>&1) || true
+
+    if ! echo "$output" | grep -qF -- "$abs" || ! echo "$output" | grep -qF -- "clamp --remove"; then
+        echo "  Expected the missing project and the --remove hint"
         echo "  Output: $output"
         return 1
     fi
@@ -1733,6 +1780,9 @@ main() {
         test_verify_session_only_project_healthy
         test_verify_ignores_remote_session
         test_verify_broken
+        test_verify_broken_suggests_remove
+        test_verify_healthy_no_remove_hint
+        test_verify_reports_missing_session_only_project
         test_info_basic
         test_info_shows_session_dates
         test_fix_explicit
