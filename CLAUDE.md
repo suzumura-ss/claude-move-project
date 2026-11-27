@@ -31,6 +31,14 @@ Test locally by running with `--dry-run` flag:
 ./clamp ./test-project ~/new-location --dry-run
 ```
 
+## Releasing
+
+Bump `VERSION` in `clamp`, commit, then push a matching tag (`v` + `VERSION`):
+```bash
+git tag v1.5.0 && git push fork v1.5.0
+```
+`.github/workflows/release.yml` checks that the tag matches `VERSION`, runs `./test.sh`, and creates a GitHub Release with `clamp` attached. mise's `github` backend installs from such releases (it ignores releases without assets).
+
 ## Key Implementation Details
 
 - Uses `set -euo pipefail` for strict error handling
