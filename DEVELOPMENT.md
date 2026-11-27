@@ -28,12 +28,13 @@ mise use -g "github:suzumura-ss/claude-move-project[asset_pattern=clamp,format=r
 
 - 公開されたばかりのリリースは、すぐには `mise upgrade` に出てこない。理由は 2 つある。
   - mise の既定の `minimum_release_age` で、公開直後のリリースがしばらく隠される。
-  - mise は GitHub API の応答をキャッシュしていて、リリース前の一覧を使い続ける。`mise cache clear <ツール>` では消えない（消えるのはバージョン一覧のキャッシュだけで、API の応答は `~/.cache/mise/github/` に残る）。
+  - mise は GitHub API の応答をキャッシュしていて、リリース前の一覧を使い続ける。`mise cache clear <ツール>` では消えない（消えるのはバージョン一覧のキャッシュだけで、API の応答はキャッシュの場所の `github/` の下に残る）。キャッシュの場所は `mise cache path` で分かり、Linux / WSL は `~/.cache/mise`、macOS は `~/Library/Caches/mise`。
+    - リリース前に一度でも mise で試していると、その時点の一覧が残る。`mise use ...@latest --minimum-release-age 0` でも古い一覧の最新が入る（macOS の erina で、1.5.1 の公開前に作られたキャッシュのせいで 1.5.0 が入った）。
 
   時間が経てば `mise upgrade` だけで上がる。すぐ上げたいときは、この fork の分の API キャッシュを消してから、待ち時間を 0 にして上げる（設定の `version = "latest"` はそのまま）。
 
   ```bash
-  rm -f ~/.cache/mise/github/https-api-github-com-suzumura-ss-claude-move-project-*
+  rm -f "$(mise cache path)"/github/https-api-github-com-suzumura-ss-claude-move-project-*
   ```
 
   ```bash
