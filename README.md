@@ -77,6 +77,7 @@ clamp --prune
 clamp --info <project-path>
 
 # Remove a project and all session data
+# (if the folder was already deleted, removes only its session data and history entries)
 clamp --remove <project-path>
 
 # Pack a project into a portable archive
@@ -129,6 +130,9 @@ clamp --info ./my-project
 # Remove project and all session data
 clamp --remove ./my-project
 
+# Clean up after a project folder was deleted by hand (path as shown by --verify)
+clamp --remove ~/old/deleted-project
+
 # Pack/unpack project for transfer
 clamp --pack ./my-project
 clamp --unpack backup.claudepack ~/new-location
@@ -159,7 +163,7 @@ clamp ./my-app ~/projects
 | `--verify` | Health check for project references |
 | `--prune` | Remove orphaned session folders |
 | `--info` | Show detailed info about a project |
-| `--remove` | Delete project and all Claude session data |
+| `--remove` | Delete project and all Claude session data (only the session data if the folder is already gone) |
 | `--pack` | Archive project into .claudepack file |
 | `--unpack` | Restore archive to destination |
 | `-p, --parents` | Create parent directories as needed |

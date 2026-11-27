@@ -52,6 +52,7 @@ HERE_MODE=false
 FIX_FROM=""
 FIX_TO=""
 FIX_APPLIED=false
+PROJECT_MISSING=false  # --remove: the project folder no longer exists
 PATH_ENCODING=""  # posix | windows; set via --encoding, else detected in main()
 
 log_info() {
@@ -92,6 +93,7 @@ Operations:
   (default)           Move project to new location
   --here              Move project into current directory
   --remove            Delete project and all Claude session data
+                      (if the folder is already gone, removes only its session data)
   --pack              Archive project into portable .claudepack file
   --unpack            Restore archive to destination with path rewriting
   --list              List all Claude projects with status
@@ -127,6 +129,9 @@ Examples:
 
   # Remove project and all session data
   clamp --remove ./my-project
+
+  # Clean up after a project folder was deleted by hand (path as shown by --verify)
+  clamp --remove ~/old/deleted-project
 
   # Pack/unpack project
   clamp --pack ./my-project
@@ -651,7 +656,10 @@ parse_args() {
 }
 
 # Validate source project exists and resolve paths
+# With "allow_missing", a source directory that no longer exists is accepted
+# (sets PROJECT_MISSING=true) so its leftover Claude data can still be handled.
 validate_source_project() {
+    local allow_missing="${1:-}"
     # Check if source is a symlink
     if [[ -L "$SOURCE" ]]; then
         log_warn "Source is a symlink. Will use the symlink path, not its target."
@@ -660,8 +668,11 @@ validate_source_project() {
 
     # Resolve source path
     if [[ ! -d "$SOURCE" ]]; then
-        log_error "Source directory does not exist: $SOURCE"
-        exit 1
+        if [[ "$allow_missing" != "allow_missing" ]]; then
+            log_error "Source directory does not exist: $SOURCE"
+            exit 1
+        fi
+        PROJECT_MISSING=true
     fi
     SOURCE_ABS=$(get_absolute_path "$SOURCE")
     log_verbose "Resolved source path: $SOURCE_ABS"
@@ -761,7 +772,16 @@ validate_move() {
 
 # Validate inputs for remove operation
 validate_remove() {
-    validate_source_project
+    validate_source_project allow_missing
+
+    # A missing folder is only accepted when it left Claude Code data behind
+    if [[ "$PROJECT_MISSING" == true ]]; then
+        if [[ ! -d "$PROJECTS_DIR/$OLD_ENCODED" && $(_count_history_entries "$SOURCE_ABS") -eq 0 ]]; then
+            log_error "Source directory does not exist: $SOURCE"
+            log_error "No Claude Code data found for: $SOURCE_ABS"
+            exit 1
+        fi
+    fi
 
     # Check for history folder (warn if not found)
     if [[ ! -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
@@ -962,7 +982,7 @@ show_preview_move() {
     # Count history.jsonl entries
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
-        entry_count=$(grep -c -F -- "\"project\":\"$(to_history_form "$SOURCE_ABS")\"" "$HISTORY_FILE" 2>/dev/null) || entry_count=0
+        entry_count=$(_count_history_entries "$SOURCE_ABS")
         echo "History Index Updates:"
         echo "  File: $HISTORY_FILE"
         echo "  Entries to update: $entry_count reference(s)"
@@ -988,11 +1008,17 @@ show_preview_remove() {
     fi
     echo ""
 
-    local project_size
-    project_size=$(get_folder_size "$SOURCE_ABS")
-    echo "Project to DELETE:"
-    echo "  Path: $SOURCE_ABS"
-    echo "  Size: $project_size"
+    if [[ "$PROJECT_MISSING" == true ]]; then
+        echo "Project folder:"
+        echo "  Path: $SOURCE_ABS"
+        echo "  (already deleted — only Claude Code data below will be removed)"
+    else
+        local project_size
+        project_size=$(get_folder_size "$SOURCE_ABS")
+        echo "Project to DELETE:"
+        echo "  Path: $SOURCE_ABS"
+        echo "  Size: $project_size"
+    fi
     echo ""
 
     echo "Session Data to DELETE:"
@@ -1011,7 +1037,7 @@ show_preview_remove() {
     # Count history.jsonl entries to remove
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
-        entry_count=$(grep -c -F -- "\"project\":\"$(to_history_form "$SOURCE_ABS")\"" "$HISTORY_FILE" 2>/dev/null) || entry_count=0
+        entry_count=$(_count_history_entries "$SOURCE_ABS")
         echo "History Index Entries to REMOVE: $entry_count"
     fi
     echo ""
@@ -1053,7 +1079,7 @@ show_preview_pack() {
     # Count history.jsonl entries
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
-        entry_count=$(grep -c -F -- "\"project\":\"$(to_history_form "$SOURCE_ABS")\"" "$HISTORY_FILE" 2>/dev/null) || entry_count=0
+        entry_count=$(_count_history_entries "$SOURCE_ABS")
         echo "History Index Entries: $entry_count"
     fi
     echo ""
@@ -1252,15 +1278,21 @@ execute_remove() {
         log_success "Deleted session folder"
     fi
 
-    # Step 4: Delete project folder
-    log_info "Deleting project folder..."
-    rm -rf "$SOURCE_ABS"
-    log_success "Deleted project folder"
+    # Step 4: Delete project folder (unless it is already gone)
+    if [[ "$PROJECT_MISSING" != true ]]; then
+        log_info "Deleting project folder..."
+        rm -rf "$SOURCE_ABS"
+        log_success "Deleted project folder"
+    fi
 
     echo ""
     log_success "Removal complete!"
     echo ""
-    echo "Project and all session data have been permanently deleted."
+    if [[ "$PROJECT_MISSING" == true ]]; then
+        echo "Session data and history entries of the deleted project have been removed."
+    else
+        echo "Project and all session data have been permanently deleted."
+    fi
 }
 
 # Execute pack operation
@@ -1524,6 +1556,12 @@ _encode_paths() {
         [[ -n "$p" ]] && encode_path "$p"
     done <<< "$1"
     return 0
+}
+
+# Number of history.jsonl entries for a project (0 if the file is missing).
+_count_history_entries() {
+    [[ -f "$HISTORY_FILE" ]] || { echo 0; return 0; }
+    grep -c -F -- "\"project\":\"$(to_history_form "$1")\"" "$HISTORY_FILE" 2>/dev/null || true
 }
 
 # All known project paths: history.jsonl entries plus session cwd records.
@@ -1944,7 +1982,7 @@ execute_info() {
     # History entries
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
-        entry_count=$(grep -c -F -- "\"project\":\"$(to_history_form "$SOURCE_ABS")\"" "$HISTORY_FILE" 2>/dev/null) || entry_count=0
+        entry_count=$(_count_history_entries "$SOURCE_ABS")
         echo "History entries: $entry_count"
     else
         echo "History entries: (history file not found)"
@@ -2007,7 +2045,7 @@ execute_fix_explicit() {
     # Check history entries
     local entry_count=0
     if [[ -f "$HISTORY_FILE" ]]; then
-        entry_count=$(grep -c -F -- "\"project\":\"$(to_history_form "$old_path")\"" "$HISTORY_FILE" 2>/dev/null) || entry_count=0
+        entry_count=$(_count_history_entries "$old_path")
         if [[ $entry_count -gt 0 ]]; then
             echo "History entries to update: $entry_count"
             changes=1

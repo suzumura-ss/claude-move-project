@@ -694,6 +694,73 @@ test_list_broken_project() {
     fi
 }
 
+test_remove_missing_project_deletes_claude_data() {
+    # The project folder is already gone: --remove deletes only the session
+    # folder and history.jsonl entries, and leaves other projects alone
+    create_mock_project "$TEST_DIR/gone-project"
+    create_mock_project "$TEST_DIR/kept-project"
+    local gone_abs kept_abs
+    gone_abs=$(cd "$TEST_DIR/gone-project" && pwd)
+    kept_abs=$(cd "$TEST_DIR/kept-project" && pwd)
+    rm -rf "$TEST_DIR/gone-project"
+
+    "$SCRIPT" --remove "$gone_abs" -f >/dev/null 2>&1 </dev/null || true
+
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$gone_abs")" "Session folder should be deleted" || return 1
+    assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$gone_abs\"" "History entries should be removed" || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$kept_abs")" "Other project's sessions must remain" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$kept_abs\"" "Other project's history must remain"
+}
+
+test_remove_missing_project_preview() {
+    # The preview says the project folder is already gone, instead of offering to delete it
+    create_mock_project "$TEST_DIR/gone-project"
+    local gone_abs
+    gone_abs=$(cd "$TEST_DIR/gone-project" && pwd)
+    rm -rf "$TEST_DIR/gone-project"
+
+    local output
+    output=$("$SCRIPT" --remove "$gone_abs" --dry-run 2>&1 </dev/null) || true
+
+    if ! echo "$output" | grep -qF -- "already deleted" || echo "$output" | grep -qF -- "Project to DELETE"; then
+        echo "  Expected the preview to say the project folder is already deleted"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_remove_missing_project_summary() {
+    # After removal, the summary does not claim the (already gone) project folder was deleted
+    create_mock_project "$TEST_DIR/gone-project"
+    local gone_abs
+    gone_abs=$(cd "$TEST_DIR/gone-project" && pwd)
+    rm -rf "$TEST_DIR/gone-project"
+
+    local output
+    output=$("$SCRIPT" --remove "$gone_abs" -f 2>&1 </dev/null) || true
+
+    if echo "$output" | grep -qF -- "Deleted project folder" \
+        || echo "$output" | grep -qF -- "Project and all session data"; then
+        echo "  Summary should not mention deleting the project folder"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_remove_unknown_missing_path_fails() {
+    # A path with no folder and no Claude Code data (e.g. a typo) is an error
+    create_mock_project "$TEST_DIR/real-project"
+
+    local output status=0
+    output=$("$SCRIPT" --remove "$TEST_DIR/no-such-project" -f 2>&1 </dev/null) || status=$?
+
+    if [[ $status -eq 0 ]] || ! echo "$output" | grep -qF -- "No Claude Code data found"; then
+        echo "  Expected an error for an unknown path (status: $status)"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_here_mode() {
     # Create source project
     create_mock_project "$TEST_DIR/source-for-here"
@@ -1411,6 +1478,20 @@ test_win_prune_keeps_session_only_project() {
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$encoded" "Session of an existing project must not be pruned"
 }
 
+test_win_remove_missing_project() {
+    # Windows-form history entries ("D:\\projects\\foo") of a deleted project are removed too
+    create_mock_windows_project "$TEST_DIR/gone-project"
+    PATH_ENCODING="windows"
+    local gone_win
+    gone_win=$(get_absolute_path "$TEST_DIR/gone-project")
+    rm -rf "$TEST_DIR/gone-project"
+
+    "$SCRIPT" --encoding windows --remove "$gone_win" -f >/dev/null 2>&1 </dev/null || true
+
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$gone_win")" "Session folder should be deleted" || return 1
+    assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$(to_history_form "$gone_win")" "History entries should be removed"
+}
+
 test_win_move_basic() {
     create_mock_windows_project "$TEST_DIR/source-proj"
 
@@ -1641,6 +1722,10 @@ main() {
         test_list_ignores_remote_session
         test_list_empty
         test_list_broken_project
+        test_remove_missing_project_deletes_claude_data
+        test_remove_missing_project_preview
+        test_remove_missing_project_summary
+        test_remove_unknown_missing_path_fails
         test_here_mode
         test_parents_flag
         test_parents_flag_not_set
@@ -1697,6 +1782,7 @@ main() {
         test_win_list_normalizes_git_bash_cwd
         test_win_verify_broken
         test_win_prune_keeps_session_only_project
+        test_win_remove_missing_project
         test_win_move_basic
         test_win_move_rewrites_all_path_forms
         test_win_fix_explicit
