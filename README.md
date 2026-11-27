@@ -27,7 +27,22 @@ A bash utility that moves Claude Code projects while preserving all session hist
 
 ## Installation
 
-### Homebrew (macOS/Linux)
+### mise (this fork, macOS/Linux/WSL)
+
+Releases of this fork attach the `clamp` script, which [mise](https://mise.jdx.dev/)'s `github` backend installs:
+
+```bash
+mise use -g "github:suzumura-ss/claude-move-project[asset_pattern=clamp,format=raw,bin=clamp]@latest"
+```
+
+Update with `mise upgrade`. (`asset_pattern` is needed because the asset name has no OS/architecture suffix; `format=raw` installs the file as-is.)
+Under Git Bash on Windows, download the script instead:
+
+```bash
+mkdir -p ~/bin && curl -fsSL https://github.com/suzumura-ss/claude-move-project/releases/latest/download/clamp -o ~/bin/clamp && chmod +x ~/bin/clamp
+```
+
+### Homebrew (macOS/Linux, upstream)
 
 ```bash
 brew install wsagency/tap/clamp
