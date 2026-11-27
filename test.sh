@@ -72,6 +72,11 @@ setup_test_env() {
 
     # Export for the script to use
     export HOME="$TEST_DIR"
+
+    # Never touch the real Claude Desktop records (e.g. %APPDATA% under Git Bash):
+    # point clamp at a sandbox folder and pretend the app is not running
+    export CLAMP_DESKTOP_SESSIONS_DIR="$TEST_DIR/desktop-sessions"
+    export CLAMP_DESKTOP_RUNNING=0
 }
 
 # Cleanup test environment
@@ -170,6 +175,24 @@ create_broken_project_with_two_matches() {
     create_mock_project "$TEST_DIR/old/proj"
     rm -rf "$TEST_DIR/old"
     mkdir -p "$TEST_DIR/a/proj" "$TEST_DIR/b/proj"
+}
+
+# Create a Claude Desktop session record (one-line JSON, like the app writes)
+# whose path fields point at <cwd> (filesystem form). Prints the record path.
+create_desktop_record() {
+    local cwd="$1"
+    local kind="${2:-local}"   # local | ssh
+    local hist sep="/"
+    hist=$(to_history_form "$cwd")
+    [[ "$PATH_ENCODING" == "windows" ]] && sep='\\'   # JSON-escaped backslash
+    local dir="$CLAMP_DESKTOP_SESSIONS_DIR/account-id/org-id"
+    mkdir -p "$dir"
+    local file="$dir/local_$(printf '%04d' $RANDOM)-$(date +%s%N).json"
+    local ssh=""
+    [[ "$kind" == "ssh" ]] && ssh=',"sshConfig":{"host":"example"}'
+    printf '{"sessionId":"local_x","cliSessionId":"session1","cwd":"%s","originCwd":"%s","gitAnchors":[{"gitRoot":"%s","commonDir":"%s"}],"folderPlace":{"cwd":"%s","realPath":"%s"},"writtenBranches":["%s\\u0000main"],"title":"t"%s}' \
+        "$hist" "$hist" "$hist" "$hist${sep}.git" "$hist" "$hist" "$hist" "$ssh" > "$file"
+    echo "$file"
 }
 
 # Assert file exists
@@ -761,6 +784,186 @@ test_remove_unknown_missing_path_fails() {
     fi
 }
 
+test_desktop_move_rewrites_record() {
+    # Moving a project rewrites every path field of its Claude Desktop session record
+    create_mock_project "$TEST_DIR/src-proj"
+    local src dest record
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    dest="$TEST_DIR/dest-proj"
+    record=$(create_desktop_record "$src")
+
+    "$SCRIPT" "$src" "$dest" -f >/dev/null 2>&1 </dev/null || true
+
+    local expected
+    expected=$(PATH_ENCODING=posix create_desktop_record "$dest")
+    if ! diff <(cat "$record") <(cat "$expected") >/dev/null; then
+        echo "  Record should be rewritten to the new path"
+        echo "  Actual:   $(cat "$record")"
+        echo "  Expected: $(cat "$expected")"
+        return 1
+    fi
+}
+
+test_desktop_move_leaves_other_records() {
+    # A sibling with the same prefix (src-proj-v2) and SSH session records are not rewritten
+    create_mock_project "$TEST_DIR/src-proj"
+    local src sibling_record ssh_record sibling_before ssh_before
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    sibling_record=$(create_desktop_record "$src-v2")
+    ssh_record=$(create_desktop_record "$src" ssh)
+    sibling_before=$(cat "$sibling_record")
+    ssh_before=$(cat "$ssh_record")
+
+    "$SCRIPT" "$src" "$TEST_DIR/dest-proj" -f >/dev/null 2>&1 </dev/null || true
+
+    assert_eq "$(cat "$sibling_record")" "$sibling_before" "Sibling project's record must not change" || return 1
+    assert_eq "$(cat "$ssh_record")" "$ssh_before" "SSH session record must not change"
+}
+
+test_desktop_move_backs_up_record() {
+    # The original record is copied to ~/.claude/desktop-sessions.backup.<timestamp>/ before rewriting
+    create_mock_project "$TEST_DIR/src-proj"
+    local src record original
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    record=$(create_desktop_record "$src")
+    original=$(cat "$record")
+
+    "$SCRIPT" "$src" "$TEST_DIR/dest-proj" -f >/dev/null 2>&1 </dev/null || true
+
+    local backup
+    backup=$(find "$MOCK_CLAUDE_DIR" -path '*desktop-sessions.backup.*' -name "$(basename "$record")" -type f | head -1)
+    if [[ -z "$backup" ]]; then
+        echo "  Expected a backup of the record under $MOCK_CLAUDE_DIR/desktop-sessions.backup.*"
+        return 1
+    fi
+    assert_eq "$(cat "$backup")" "$original" "Backup should hold the original record"
+}
+
+test_desktop_move_while_running() {
+    # While Claude Desktop runs, its records are left alone with a hint to run --fix later;
+    # the CLI-side move still happens
+    create_mock_project "$TEST_DIR/src-proj"
+    local src dest record before
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    dest="$TEST_DIR/dest-proj"
+    record=$(create_desktop_record "$src")
+    before=$(cat "$record")
+
+    local output
+    output=$(CLAMP_DESKTOP_RUNNING=1 "$SCRIPT" "$src" "$dest" -f 2>&1 </dev/null) || true
+
+    assert_dir_exists "$dest" "Project should still be moved" || return 1
+    assert_eq "$(cat "$record")" "$before" "Record must not change while the app runs" || return 1
+    if ! echo "$output" | grep -qF -- "Claude Desktop is running" \
+        || ! echo "$output" | grep -qF -- "clamp --fix --from \"$src\" --to \"$dest\""; then
+        echo "  Expected a warning with the --fix command to run later"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_desktop_remove_deletes_records() {
+    # --remove deletes the project's desktop records (after backing them up) and keeps others
+    create_mock_project "$TEST_DIR/gone-project"
+    local gone record other
+    gone=$(cd "$TEST_DIR/gone-project" && pwd)
+    record=$(create_desktop_record "$gone")
+    other=$(create_desktop_record "$gone-v2")
+
+    "$SCRIPT" --remove "$gone" -f >/dev/null 2>&1 </dev/null || true
+
+    assert_not_exists "$record" "Desktop record should be deleted" || return 1
+    assert_exists "$other" "Other project's record must remain" || return 1
+    if [[ -z "$(find "$MOCK_CLAUDE_DIR" -path '*desktop-sessions.backup.*' -name "$(basename "$record")")" ]]; then
+        echo "  Expected a backup of the deleted record"
+        return 1
+    fi
+}
+
+test_desktop_remove_missing_project_with_only_records() {
+    # A deleted folder that left only desktop records can still be cleaned up with --remove
+    local gone="$TEST_DIR/gone-project" record
+    record=$(create_desktop_record "$gone")
+
+    local output status=0
+    output=$("$SCRIPT" --remove "$gone" -f 2>&1 </dev/null) || status=$?
+
+    if [[ $status -ne 0 ]]; then
+        echo "  --remove should accept a path that has desktop records (status: $status)"
+        echo "  Output: $output"
+        return 1
+    fi
+    assert_not_exists "$record" "Desktop record should be deleted"
+}
+
+test_desktop_remove_while_running() {
+    # While Claude Desktop runs, --remove keeps its records and says how to finish later
+    create_mock_project "$TEST_DIR/gone-project"
+    local gone record
+    gone=$(cd "$TEST_DIR/gone-project" && pwd)
+    record=$(create_desktop_record "$gone")
+
+    local output
+    output=$(CLAMP_DESKTOP_RUNNING=1 "$SCRIPT" --remove "$gone" -f 2>&1 </dev/null) || true
+
+    assert_exists "$record" "Record must remain while the app runs" || return 1
+    if ! echo "$output" | grep -qF -- "Claude Desktop is running" \
+        || ! echo "$output" | grep -qF -- "clamp --remove \"$gone\""; then
+        echo "  Expected a warning with the --remove command to run later"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_desktop_move_preview_shows_count() {
+    # The move preview (--dry-run) lists how many desktop records will be updated
+    create_mock_project "$TEST_DIR/src-proj"
+    local src
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    create_desktop_record "$src" >/dev/null
+
+    local output
+    output=$("$SCRIPT" "$src" "$TEST_DIR/dest-proj" --dry-run 2>&1 </dev/null) || true
+
+    if ! echo "$output" | grep -qF -- "Claude Desktop session records to update: 1"; then
+        echo "  Expected the desktop record count in the preview"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_desktop_remove_preview_shows_count() {
+    # The remove preview lists how many desktop records will be deleted
+    create_mock_project "$TEST_DIR/gone-project"
+    local gone
+    gone=$(cd "$TEST_DIR/gone-project" && pwd)
+    create_desktop_record "$gone" >/dev/null
+
+    local output
+    output=$("$SCRIPT" --remove "$gone" --dry-run 2>&1 </dev/null) || true
+
+    if ! echo "$output" | grep -qF -- "Claude Desktop session records to DELETE: 1"; then
+        echo "  Expected the desktop record count in the preview"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_remove_missing_path_under_root_is_resolved_cleanly() {
+    # A missing path right under the filesystem root resolves without a doubled slash
+    local missing="/clamp-no-such-$RANDOM-$$/project"
+
+    local output
+    output=$("$SCRIPT" --remove "$missing" -f 2>&1 </dev/null) || true
+
+    if ! echo "$output" | grep -qF -- "No Claude Code data found for: $missing" \
+        || echo "$output" | grep -qF -- "//"; then
+        echo "  Expected 'No Claude Code data found for: $missing'"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_here_mode() {
     # Create source project
     create_mock_project "$TEST_DIR/source-for-here"
@@ -910,6 +1113,64 @@ test_verify_reports_missing_session_only_project() {
     fi
 }
 
+test_desktop_verify_reports_missing_project() {
+    # A deleted project known only from a desktop record is reported, with the --remove hint
+    local gone="$TEST_DIR/gone-project"
+    create_desktop_record "$gone" >/dev/null
+
+    local output
+    output=$("$SCRIPT" --verify 2>&1) || true
+
+    if ! echo "$output" | grep -qF -- "$gone" || ! echo "$output" | grep -qF -- "clamp --remove"; then
+        echo "  Expected the missing project and the --remove hint"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_desktop_list_shows_record_count() {
+    # --list shows each project's desktop session count (a nested project's records
+    # are not counted for its parent)
+    create_mock_project "$TEST_DIR/parent"
+    create_mock_project "$TEST_DIR/parent/child"
+    local parent child
+    parent=$(cd "$TEST_DIR/parent" && pwd)
+    child=$(cd "$TEST_DIR/parent/child" && pwd)
+    create_desktop_record "$parent" >/dev/null
+    create_desktop_record "$child" >/dev/null
+    create_desktop_record "$child" >/dev/null
+
+    local output
+    output=$("$SCRIPT" --list 2>&1) || true
+
+    local plain parent_line child_line
+    plain=$(echo "$output" | sed $'s/\x1b\\[[0-9;]*m//g')
+    parent_line=$(echo "$plain" | grep -A1 -xF -- "  ● $parent" | tail -1)
+    child_line=$(echo "$plain" | grep -A1 -xF -- "  ● $child" | tail -1)
+    if ! echo "$parent_line" | grep -qF -- "desktop: 1" || ! echo "$child_line" | grep -qF -- "desktop: 2"; then
+        echo "  Expected 'desktop: 1' for the parent and 'desktop: 2' for the child"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_desktop_info_shows_record_count() {
+    # --info shows the project's desktop session count
+    create_mock_project "$TEST_DIR/info-project"
+    local abs
+    abs=$(cd "$TEST_DIR/info-project" && pwd)
+    create_desktop_record "$abs" >/dev/null
+
+    local output
+    output=$("$SCRIPT" --info "$abs" 2>&1) || true
+
+    if ! echo "$output" | grep -qF -- "Claude Desktop sessions: 1"; then
+        echo "  Expected 'Claude Desktop sessions: 1'"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_info_basic() {
     # Create a project
     create_mock_project "$TEST_DIR/info-project"
@@ -1002,6 +1263,23 @@ test_fix_to_without_history_file() {
     "$SCRIPT" --fix --to "$TEST_DIR/new/desktop-project" -f >/dev/null 2>&1 </dev/null || true
 
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new_abs")" "New session folder should exist"
+}
+
+test_desktop_fix_updates_records_left_behind() {
+    # After a move done while the app was running, only the desktop record has the old
+    # path; --fix --from/--to still updates it
+    create_mock_project "$TEST_DIR/src-proj"
+    local src dest record
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    dest="$TEST_DIR/dest-proj"
+    record=$(create_desktop_record "$src")
+    CLAMP_DESKTOP_RUNNING=1 "$SCRIPT" "$src" "$dest" -f >/dev/null 2>&1 </dev/null || true
+
+    "$SCRIPT" --fix --from "$src" --to "$dest" -f >/dev/null 2>&1 </dev/null || true
+
+    local expected
+    expected=$(create_desktop_record "$dest")
+    assert_eq "$(cat "$record")" "$(cat "$expected")" "Desktop record should point to the new path"
 }
 
 test_fix_auto_detect() {
@@ -1539,6 +1817,44 @@ test_win_remove_missing_project() {
     assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$(to_history_form "$gone_win")" "History entries should be removed"
 }
 
+test_win_desktop_move_rewrites_record() {
+    # Windows-form desktop records ("D:\\projects\\foo", "\\.git", "\u0000main") are rewritten on move
+    create_mock_windows_project "$TEST_DIR/source-proj"
+    PATH_ENCODING="windows"
+    local source_win dest_win record expected
+    source_win=$(get_absolute_path "$TEST_DIR/source-proj")
+    dest_win=$(get_absolute_path "$TEST_DIR/dest-proj")
+    record=$(create_desktop_record "$source_win")
+
+    "$SCRIPT" --encoding windows "$source_win" "$dest_win" -f >/dev/null 2>&1 </dev/null || true
+
+    expected=$(create_desktop_record "$dest_win")
+    assert_eq "$(cat "$record")" "$(cat "$expected")" "Windows-form record should point to the new path"
+}
+
+test_win_remove_path_with_missing_drive_folder() {
+    # A path whose parents are missing up to the drive (D:/no-such/x) must not hang:
+    # resolving it used to recurse forever on "D:" under Git Bash
+    if [[ ! "$(uname -s)" =~ ^(MINGW|MSYS) ]]; then
+        log_skip "Drive-letter paths need Git Bash"
+        return 0
+    fi
+    PATH_ENCODING="windows"
+    local drive missing
+    drive=$(get_absolute_path "$TEST_DIR" | cut -c1-2)          # e.g. C:
+    missing="$drive/clamp-no-such-$RANDOM-$$/project"
+
+    local output status=0
+    # FUNCNEST turns runaway recursion into a quick error instead of a hang
+    output=$(FUNCNEST=100 "$SCRIPT" --encoding windows --remove "$missing" -f 2>&1 </dev/null) || status=$?
+
+    if ! echo "$output" | grep -qxF -- "$(echo -e "${RED}[ERROR]${NC}") No Claude Code data found for: $missing"; then
+        echo "  Expected 'No Claude Code data found for: $missing' (status: $status)"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_win_move_basic() {
     create_mock_windows_project "$TEST_DIR/source-proj"
 
@@ -1773,6 +2089,16 @@ main() {
         test_remove_missing_project_preview
         test_remove_missing_project_summary
         test_remove_unknown_missing_path_fails
+        test_desktop_move_rewrites_record
+        test_desktop_move_leaves_other_records
+        test_desktop_move_backs_up_record
+        test_desktop_move_while_running
+        test_desktop_remove_deletes_records
+        test_desktop_remove_missing_project_with_only_records
+        test_desktop_remove_while_running
+        test_desktop_move_preview_shows_count
+        test_desktop_remove_preview_shows_count
+        test_remove_missing_path_under_root_is_resolved_cleanly
         test_here_mode
         test_parents_flag
         test_parents_flag_not_set
@@ -1783,11 +2109,15 @@ main() {
         test_verify_broken_suggests_remove
         test_verify_healthy_no_remove_hint
         test_verify_reports_missing_session_only_project
+        test_desktop_verify_reports_missing_project
+        test_desktop_list_shows_record_count
+        test_desktop_info_shows_record_count
         test_info_basic
         test_info_shows_session_dates
         test_fix_explicit
         test_fix_to_session_only_project
         test_fix_to_without_history_file
+        test_desktop_fix_updates_records_left_behind
         test_fix_auto_detect
         test_fix_auto_names_session_only_project
         test_fix_auto_ignores_remote_session
@@ -1833,6 +2163,8 @@ main() {
         test_win_verify_broken
         test_win_prune_keeps_session_only_project
         test_win_remove_missing_project
+        test_win_desktop_move_rewrites_record
+        test_win_remove_path_with_missing_drive_folder
         test_win_move_basic
         test_win_move_rewrites_all_path_forms
         test_win_fix_explicit

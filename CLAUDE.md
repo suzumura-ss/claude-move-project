@@ -12,6 +12,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 The encoded path format replaces every non-alphanumeric character with `-`: `/path/to/my_dir.v2` becomes `-path-to-my-dir-v2`, and on Windows `D:\projects\foo` becomes `D--projects-foo`. Only `encode_path` in `clamp` may implement this rule (`test.sh` sources `clamp` and uses the same function).
 
+Claude Desktop also keeps one record per Code-tab session in `claude-code-sessions/<id>/<id>/local_<uuid>.json` under `%APPDATA%/Claude` (Windows) or `~/Library/Application Support/Claude` (macOS) — a one-line JSON in the app's undocumented format. Its path fields (`cwd`, `originCwd`, `gitAnchors[].gitRoot/commonDir`, `folderPlace.cwd/realPath`, `writtenBranches` as `<path>\u0000<branch>`) are rewritten on move/fix (only matches followed by `"`, `\` or `/`, so siblings like `<path>-v2` stay) and the records are deleted on `--remove`; records with `sshConfig` are SSH sessions and never touched. Records are backed up to `~/.claude/desktop-sessions.backup.<timestamp>/` first, and skipped with a warning while the app runs (`desktop_is_running`).
+
 Projects opened outside the CLI (e.g. the desktop app) have no `history.jsonl` entry. Their path is recovered from the `"cwd"` field of the session JSONLs: the cwd whose encoded form equals the session folder name (`_extract_session_projects`). Folders named `ssh-<uuid>` hold the desktop app's SSH sessions of a remote machine and are never treated as orphans.
 
 ## Testing
@@ -22,7 +24,7 @@ Run the test suite (works on Linux, macOS and Git Bash):
 ./test.sh test_basic_move  # one test
 ```
 
-`test.sh` calls `clamp` through a wrapper that adds `--encoding posix`, so POSIX-form tests also pass under Git Bash; tests that pass `--encoding windows` afterwards override it. Tests that need drive-letter paths skip outside Git Bash, and tests that answer prompts use util-linux `script` (skipped where unavailable).
+`setup_test_env` points `CLAMP_DESKTOP_SESSIONS_DIR` at the sandbox and sets `CLAMP_DESKTOP_RUNNING=0`, so tests never touch the real Claude Desktop records; `create_desktop_record` writes a record in the app's format. `test.sh` calls `clamp` through a wrapper that adds `--encoding posix`, so POSIX-form tests also pass under Git Bash; tests that pass `--encoding windows` afterwards override it. Tests that need drive-letter paths skip outside Git Bash, and tests that answer prompts use util-linux `script` (skipped where unavailable).
 
 Test locally by running with `--dry-run` flag:
 ```bash

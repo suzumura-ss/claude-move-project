@@ -187,6 +187,25 @@ Claude Code stores project data in three locations:
 
 This script handles all three, ensuring your session history follows your project.
 
+### 🖥️ Claude Desktop Session Records
+
+The Claude Desktop app (Windows and macOS) keeps one record per Code-tab session
+(`%APPDATA%\Claude\claude-code-sessions\` on Windows,
+`~/Library/Application Support/Claude/claude-code-sessions/` on macOS). clamp also handles them:
+
+| Operation | Claude Desktop records |
+|---|---|
+| move / `--here` / `--fix` | Path fields are rewritten to the new path |
+| `--remove` | The project's records are deleted |
+| `--verify` | Records of projects whose folder is gone are reported |
+| `--list` / `--info` | The number of desktop sessions is shown |
+
+- Records of SSH sessions (remote machines) are never touched.
+- Before records are changed, they are copied to `~/.claude/desktop-sessions.backup.<timestamp>/` (skipped with `--no-backup`).
+- **While Claude Desktop is running, its records are left alone**: the app keeps them in memory and may write them back.
+  clamp prints a warning with the command to run after you quit the app, e.g. `clamp --fix --from <old> --to <new>`.
+- These records use the app's internal, undocumented format, which may change with app updates.
+
 ### 🔄 Migration Sequence
 
 1. Backup `history.jsonl`

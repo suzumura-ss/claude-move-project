@@ -53,6 +53,7 @@ FIX_FROM=""
 FIX_TO=""
 FIX_APPLIED=false
 PROJECT_MISSING=false  # --remove: the project folder no longer exists
+DESKTOP_BACKUP_DIR=""  # backup of Claude Desktop records made in this run
 PATH_ENCODING=""  # posix | windows; set via --encoding, else detected in main()
 
 log_info() {
@@ -229,15 +230,21 @@ get_absolute_path() {
         # Path doesn't exist yet, resolve via parent
         local parent
         parent=$(dirname "$path")
+        # A bare drive ("D:") means that drive's root; dirname never goes above it
+        [[ "$parent" =~ ^[A-Za-z]:$ ]] && parent="$parent/"
         local base
         base=$(basename "$path")
         if [[ -d "$parent" ]]; then
-            resolved="$(cd "$parent" && pwd)/$base"
+            resolved="$(cd "$parent" && pwd)"
+            resolved="${resolved%/}/$base"     # the root ("/", "D:/") already ends with "/"
+        elif [[ "$parent" == "$path" ]]; then
+            # Nothing above it to resolve against (e.g. a drive that does not exist)
+            resolved="$path"
         else
             # Try to resolve parent recursively
             local resolved_parent
             resolved_parent=$(get_absolute_path "$parent")
-            resolved="$resolved_parent/$base"
+            resolved="${resolved_parent%/}/$base"
         fi
     fi
     if [[ "$PATH_ENCODING" == "windows" ]]; then
@@ -330,6 +337,150 @@ rewrite_paths_in_session_jsonls() {
         log_verbose "Rewriting paths in: $jsonl_file"
         _sed_inplace "${sed_args[@]}" "$jsonl_file"
     done
+}
+
+# ----------------------------------------------------------------------------
+# Claude Desktop session records
+#
+# The desktop app keeps one JSON record per Code-tab session in
+# claude-code-sessions/<id>/<id>/local_<uuid>.json (one line, no newline).
+# Path fields (cwd, originCwd, gitAnchors[].gitRoot/commonDir,
+# folderPlace.cwd/realPath, writtenBranches "<path>\u0000<branch>") hold the
+# project path in history form. Records with "sshConfig" belong to SSH
+# sessions of a remote machine and are never touched.
+# This is the app's internal, undocumented format.
+# ----------------------------------------------------------------------------
+
+# Folder holding the desktop records ("" when there is none on this platform).
+# CLAMP_DESKTOP_SESSIONS_DIR overrides it (used by tests).
+desktop_sessions_dir() {
+    if [[ -n "${CLAMP_DESKTOP_SESSIONS_DIR:-}" ]]; then
+        echo "$CLAMP_DESKTOP_SESSIONS_DIR"
+    elif [[ "$PATH_ENCODING" == "windows" && -n "${APPDATA:-}" ]]; then
+        echo "$(cygpath -u "$APPDATA")/Claude/claude-code-sessions"
+    elif [[ "$(uname)" == "Darwin" ]]; then
+        echo "$HOME/Library/Application Support/Claude/claude-code-sessions"
+    fi
+}
+
+# True while the Claude Desktop app runs. It keeps records in memory and may
+# write them back, so clamp does not edit them meanwhile.
+# CLAMP_DESKTOP_RUNNING=1/0 overrides the check (used by tests).
+desktop_is_running() {
+    case "${CLAMP_DESKTOP_RUNNING:-}" in
+        1) return 0 ;;
+        0) return 1 ;;
+    esac
+    if [[ "$PATH_ENCODING" == "windows" ]] && command -v powershell.exe >/dev/null 2>&1; then
+        # The CLI is also claude.exe; the app lives under WindowsApps (MSIX) or AnthropicClaude
+        powershell.exe -NoProfile -NonInteractive -Command \
+            "if (Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like '*\\WindowsApps\\Claude_*' -or \$_.Path -like '*\\AnthropicClaude\\*' }) { exit 0 } else { exit 1 }" \
+            >/dev/null 2>&1
+    elif [[ "$(uname)" == "Darwin" ]]; then
+        pgrep -f '/Claude.app/Contents/MacOS/Claude' >/dev/null 2>&1
+    else
+        return 1
+    fi
+}
+
+# Local (non-SSH) desktop records whose cwd is <fs_path> or a folder below it.
+_desktop_records_for() {
+    local dir hist sep="/"
+    dir=$(desktop_sessions_dir)
+    [[ -n "$dir" && -d "$dir" ]] || return 0
+    hist=$(to_history_form "$1")
+    [[ "$PATH_ENCODING" == "windows" ]] && sep='\\'
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        grep -qF -- '"sshConfig"' "$f" && continue
+        if grep -qF -- "\"cwd\":\"$hist\"" "$f" || grep -qF -- "\"cwd\":\"$hist$sep" "$f"; then
+            echo "$f"
+        fi
+    done < <(find "$dir" -name 'local_*.json' -type f 2>/dev/null)
+}
+
+# While the app runs, warn that <records> were not <verb> and how to finish
+# later (<command>), and succeed so the caller skips them.
+_desktop_skip_while_running() {
+    local records="$1" verb="$2" command="$3"
+    desktop_is_running || return 1
+    log_warn "Claude Desktop is running: its $(echo "$records" | grep -c .) session record(s) were not $verb."
+    log_warn "Quit the app, then run: $command"
+}
+
+# Copy desktop records (one path per line on stdin) into
+# ~/.claude/desktop-sessions.backup.<timestamp>/, keeping their layout.
+# Skipped with --no-backup.
+_desktop_backup_records() {
+    [[ "$BACKUP" == true ]] || { cat >/dev/null; return 0; }
+    local dir f rel
+    dir=$(desktop_sessions_dir)
+    if [[ -z "$DESKTOP_BACKUP_DIR" ]]; then
+        DESKTOP_BACKUP_DIR="$CLAUDE_DIR/desktop-sessions.backup.$(date +%Y%m%d-%H%M%S)"
+    fi
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        rel="${f#"$dir"/}"
+        mkdir -p "$DESKTOP_BACKUP_DIR/$(dirname "$rel")"
+        cp -p "$f" "$DESKTOP_BACKUP_DIR/$rel"
+    done
+}
+
+# Number of desktop records clamp would update or remove for <fs_path>
+# (cwd is <fs_path> or a folder below it).
+_desktop_records_count_under() {
+    _desktop_records_for "$1" | grep -c . || true
+}
+
+# Number of local desktop records whose cwd is exactly <fs_path>
+# (records of nested projects are counted for those projects, not the parent).
+_desktop_record_count() {
+    local dir hist
+    dir=$(desktop_sessions_dir)
+    [[ -n "$dir" && -d "$dir" ]] || { echo 0; return 0; }
+    hist=$(to_history_form "$1")
+    find "$dir" -name 'local_*.json' -type f -exec grep -lF -- "\"cwd\":\"$hist\"" {} + 2>/dev/null | \
+        while IFS= read -r f; do
+            grep -qF -- '"sshConfig"' "$f" || echo "$f"
+        done | grep -c . || true
+}
+
+# Rewrite <old_fs> -> <new_fs> in the desktop records of <old_fs>.
+# Only matches followed by '"', '\' or '/' are replaced, so a sibling such as
+# <old_fs>-v2 is left alone.
+_desktop_rewrite_records() {
+    local old_fs="$1" new_fs="$2"
+    local old_escaped new_escaped f
+    local records
+    records=$(_desktop_records_for "$old_fs")
+    [[ -n "$records" ]] || return 0
+    _desktop_skip_while_running "$records" "updated" "clamp --fix --from \"$old_fs\" --to \"$new_fs\"" && return 0
+    log_info "Updating Claude Desktop session records..."
+    echo "$records" | _desktop_backup_records
+    old_escaped=$(escape_for_sed "$(to_history_form "$old_fs")")
+    new_escaped=$(escape_for_sed "$(to_history_form "$new_fs")")
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        _sed_inplace "s|$old_escaped\([\"\\\\/]\)|$new_escaped\1|g" "$f"
+    done <<< "$records"
+    log_success "Updated Claude Desktop session records"
+}
+
+# Delete the desktop records of <fs_path> (after backing them up).
+_desktop_remove_records() {
+    local fs_path="$1"
+    local records
+    records=$(_desktop_records_for "$fs_path")
+    [[ -n "$records" ]] || return 0
+    _desktop_skip_while_running "$records" "removed" "clamp --remove \"$fs_path\"" && return 0
+    log_info "Removing Claude Desktop session records..."
+    echo "$records" | _desktop_backup_records
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && rm -f "$f"
+    done <<< "$records"
+    log_success "Removed Claude Desktop session records"
 }
 
 # Rollback on failure
@@ -776,7 +927,8 @@ validate_remove() {
 
     # A missing folder is only accepted when it left Claude Code data behind
     if [[ "$PROJECT_MISSING" == true ]]; then
-        if [[ ! -d "$PROJECTS_DIR/$OLD_ENCODED" && $(_count_history_entries "$SOURCE_ABS") -eq 0 ]]; then
+        if [[ ! -d "$PROJECTS_DIR/$OLD_ENCODED" && $(_count_history_entries "$SOURCE_ABS") -eq 0 \
+            && -z "$(_desktop_records_for "$SOURCE_ABS")" ]]; then
             log_error "Source directory does not exist: $SOURCE"
             log_error "No Claude Code data found for: $SOURCE_ABS"
             exit 1
@@ -991,6 +1143,13 @@ show_preview_move() {
     fi
     echo ""
 
+    local desktop_count
+    desktop_count=$(_desktop_records_count_under "$SOURCE_ABS")
+    if [[ $desktop_count -gt 0 ]]; then
+        echo "Claude Desktop session records to update: $desktop_count"
+        echo ""
+    fi
+
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
         echo "Backup will be created at:"
         echo "  $HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
@@ -1039,6 +1198,11 @@ show_preview_remove() {
         local entry_count
         entry_count=$(_count_history_entries "$SOURCE_ABS")
         echo "History Index Entries to REMOVE: $entry_count"
+    fi
+    local desktop_count
+    desktop_count=$(_desktop_records_count_under "$SOURCE_ABS")
+    if [[ $desktop_count -gt 0 ]]; then
+        echo "Claude Desktop session records to DELETE: $desktop_count"
     fi
     echo ""
 
@@ -1242,6 +1406,9 @@ execute_move() {
         log_success "Rewrote paths in session transcripts"
     fi
 
+    # Step 6: Rewrite Claude Desktop session records
+    _desktop_rewrite_records "$SOURCE_ABS" "$DEST_ABS"
+
     echo ""
     log_success "Migration complete!"
     echo ""
@@ -1277,6 +1444,9 @@ execute_remove() {
         rm -rf "$PROJECTS_DIR/$OLD_ENCODED"
         log_success "Deleted session folder"
     fi
+
+    # Step 3b: Delete Claude Desktop session records
+    _desktop_remove_records "$SOURCE_ABS"
 
     # Step 4: Delete project folder (unless it is already gone)
     if [[ "$PROJECT_MISSING" != true ]]; then
@@ -1514,6 +1684,17 @@ _extract_history_projects() {
         done | sort -u || true
 }
 
+# Convert a '"cwd":"<history form>"' match to a filesystem-form path.
+# (Sessions run from Git Bash record cwd as /d/foo; it becomes D:/foo.)
+_cwd_field_to_path() {
+    local path="${1#\"cwd\":\"}"
+    path=$(from_history_form "${path%\"}")
+    if [[ "$PATH_ENCODING" == "windows" ]]; then
+        path=$(to_native_form "$path")
+    fi
+    echo "$path"
+}
+
 # Extract project paths recorded in session folders, normalized to filesystem form.
 # Projects opened outside the CLI (e.g. the desktop app) have no history.jsonl
 # entry, so the "cwd" field of the session JSONLs is the only record of the path.
@@ -1526,12 +1707,7 @@ _extract_session_projects() {
         [[ -d "$session_dir" ]] || continue
         encoded=$(basename "$session_dir")
         while IFS= read -r cwd; do
-            path="${cwd#\"cwd\":\"}"
-            path=$(from_history_form "${path%\"}")
-            if [[ "$PATH_ENCODING" == "windows" ]]; then
-                # Sessions run from Git Bash record cwd as /d/foo
-                path=$(to_native_form "$path")
-            fi
+            path=$(_cwd_field_to_path "$cwd")
             if [[ "$(encode_path "$path")" == "$encoded" ]]; then
                 echo "$path"
                 break
@@ -1564,9 +1740,24 @@ _count_history_entries() {
     grep -c -F -- "\"project\":\"$(to_history_form "$1")\"" "$HISTORY_FILE" 2>/dev/null || true
 }
 
-# All known project paths: history.jsonl entries plus session cwd records.
+# Project paths (filesystem form) recorded as the cwd of local desktop records.
+_extract_desktop_projects() {
+    local dir f cwd
+    dir=$(desktop_sessions_dir)
+    [[ -n "$dir" && -d "$dir" ]] || return 0
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        grep -qF -- '"sshConfig"' "$f" && continue
+        cwd=$(grep -o -m 1 '"cwd":"[^"]*"' "$f" | head -1) || true
+        [[ -n "$cwd" ]] || continue
+        _cwd_field_to_path "$cwd"
+    done < <(find "$dir" -name 'local_*.json' -type f 2>/dev/null)
+}
+
+# All known project paths: history.jsonl entries, session cwd records and
+# Claude Desktop records.
 _extract_known_projects() {
-    { _extract_history_projects; _extract_session_projects; } | sort -u
+    { _extract_history_projects; _extract_session_projects; _extract_desktop_projects; } | sort -u
 }
 
 # Execute list operation
@@ -1692,6 +1883,11 @@ execute_list() {
                 local session_size
                 session_size=$(get_folder_size "$PROJECTS_DIR/$encoded")
                 size_info=" | sessions: $session_size"
+            fi
+            local desktop_count
+            desktop_count=$(_desktop_record_count "$proj_path")
+            if [[ $desktop_count -gt 0 ]]; then
+                size_info="$size_info | desktop: $desktop_count"
             fi
 
             echo -e "  $status_icon $proj_path$status_label"
@@ -1988,6 +2184,11 @@ execute_info() {
     else
         echo "History entries: (history file not found)"
     fi
+
+    # Claude Desktop session records (only where the app keeps them)
+    if [[ -n "$(desktop_sessions_dir)" ]]; then
+        echo "Claude Desktop sessions: $(_desktop_record_count "$SOURCE_ABS")"
+    fi
 }
 
 # True if $1 is a menu number between 1 and $2.
@@ -2053,6 +2254,14 @@ execute_fix_explicit() {
         fi
     fi
 
+    # Check Claude Desktop session records
+    local desktop_count
+    desktop_count=$(_desktop_records_count_under "$old_path")
+    if [[ $desktop_count -gt 0 ]]; then
+        echo "Claude Desktop session records to update: $desktop_count"
+        changes=1
+    fi
+
     if [[ $changes -eq 0 ]]; then
         log_info "Nothing to fix — references already correct"
         return 0
@@ -2104,6 +2313,8 @@ execute_fix_explicit() {
         rewrite_paths_in_session_jsonls "$PROJECTS_DIR/$new_encoded" "$old_path" "$new_path"
         log_success "Rewrote paths in session transcripts"
     fi
+
+    _desktop_rewrite_records "$old_path" "$new_path"
 
     echo ""
     FIX_APPLIED=true
