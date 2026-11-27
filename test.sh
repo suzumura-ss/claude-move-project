@@ -197,6 +197,32 @@ create_desktop_record() {
     echo "$file"
 }
 
+# Write ~/.claude.json the way Claude Code does (JSON.stringify(..., null, 2),
+# no trailing newline) with the given "projects" keys (history form, i.e.
+# JSON-escaped). Each entry holds a trust flag and an allowed tool.
+write_claude_json() {
+    local out='{
+  "numStartups": 3,
+  "projects": {'
+    local key first=true
+    for key in "$@"; do
+        $first || out="$out,"
+        first=false
+        out="$out
+    \"$key\": {
+      \"allowedTools\": [
+        \"Bash(ls)\"
+      ],
+      \"hasTrustDialogAccepted\": true
+    }"
+    done
+    out="$out
+  },
+  \"userID\": \"test\"
+}"
+    printf '%s' "$out" > "$HOME/.claude.json"
+}
+
 # Assert file exists
 assert_exists() {
     local path="$1"
@@ -966,6 +992,154 @@ test_remove_missing_path_under_root_is_resolved_cleanly() {
     fi
 }
 
+test_claude_json_move_renames_project_key() {
+    # Moving a project renames its ~/.claude.json "projects" entry (trust, allowed
+    # tools, ...) to the new path; other entries and settings stay as they are
+    create_mock_project "$TEST_DIR/src-proj"
+    create_mock_project "$TEST_DIR/other-proj"
+    local src dest other
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    other=$(cd "$TEST_DIR/other-proj" && pwd)
+    dest="$TEST_DIR/dest-proj"
+    write_claude_json "$other" "$src"
+
+    "$SCRIPT" "$src" "$dest" -f >/dev/null 2>&1 </dev/null || true
+
+    local actual
+    actual=$(cat "$HOME/.claude.json")
+    write_claude_json "$other" "$dest"
+    assert_eq "$actual" "$(cat "$HOME/.claude.json")" "The project key should be renamed in place"
+}
+
+test_claude_json_move_subfolders_only() {
+    # Entries of folders below the project move along; a sibling with the same prefix
+    # (src-proj-v2) and SSH session keys ("ssh:...") are left alone
+    create_mock_project "$TEST_DIR/src-proj"
+    local src dest
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    dest="$TEST_DIR/dest-proj"
+    write_claude_json "$src" "$src/web" "$src-v2" "ssh:remote-host:$src"
+
+    "$SCRIPT" "$src" "$dest" -f >/dev/null 2>&1 </dev/null || true
+
+    local actual
+    actual=$(cat "$HOME/.claude.json")
+    write_claude_json "$dest" "$dest/web" "$src-v2" "ssh:remote-host:$src"
+    assert_eq "$actual" "$(cat "$HOME/.claude.json")" "Only the project and its subfolders should be renamed"
+}
+
+test_claude_json_move_keeps_existing_target() {
+    # If the new path already has an entry (e.g. re-trusted after a manual move),
+    # it is not overwritten: the old entry stays and a warning is shown
+    create_mock_project "$TEST_DIR/src-proj"
+    local src dest
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    dest="$TEST_DIR/dest-proj"
+    write_claude_json "$src" "$dest"
+    local before
+    before=$(cat "$HOME/.claude.json")
+
+    local output
+    output=$("$SCRIPT" "$src" "$dest" -f 2>&1 </dev/null) || true
+
+    assert_eq "$(cat "$HOME/.claude.json")" "$before" "Existing entries must not change" || return 1
+    if ! echo "$output" | grep -qF -- "already has settings in ~/.claude.json"; then
+        echo "  Expected a warning about the existing entry"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_claude_json_move_backs_up_file() {
+    # ~/.claude.json is copied to ~/.claude.json.backup.<timestamp> before it is changed
+    create_mock_project "$TEST_DIR/src-proj"
+    local src
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    write_claude_json "$src"
+    local before
+    before=$(cat "$HOME/.claude.json")
+
+    "$SCRIPT" "$src" "$TEST_DIR/dest-proj" -f >/dev/null 2>&1 </dev/null || true
+
+    local backup
+    backup=$(ls "$HOME"/.claude.json.backup.* 2>/dev/null | head -1)
+    if [[ -z "$backup" ]]; then
+        echo "  Expected $HOME/.claude.json.backup.*"
+        return 1
+    fi
+    assert_eq "$(cat "$backup")" "$before" "Backup should hold the original file"
+}
+
+test_claude_json_remove_deletes_entries() {
+    # --remove deletes the project's entries (and its subfolders') wherever they are,
+    # keeping the JSON valid (no dangling comma when the last entry goes)
+    create_mock_project "$TEST_DIR/gone-proj"
+    local gone
+    gone=$(cd "$TEST_DIR/gone-proj" && pwd)
+    write_claude_json "/keep/first" "$gone" "/keep/middle" "$gone/web"
+
+    "$SCRIPT" --remove "$gone" -f >/dev/null 2>&1 </dev/null || true
+
+    local actual
+    actual=$(cat "$HOME/.claude.json")
+    write_claude_json "/keep/first" "/keep/middle"
+    assert_eq "$actual" "$(cat "$HOME/.claude.json")" "Only the project's entries should be removed"
+}
+
+test_claude_json_remove_last_remaining_entry() {
+    # Removing the only entry leaves an empty "projects" object
+    create_mock_project "$TEST_DIR/gone-proj"
+    local gone
+    gone=$(cd "$TEST_DIR/gone-proj" && pwd)
+    write_claude_json "$gone"
+
+    "$SCRIPT" --remove "$gone" -f >/dev/null 2>&1 </dev/null || true
+
+    local actual
+    actual=$(cat "$HOME/.claude.json")
+    write_claude_json
+    assert_eq "$actual" "$(cat "$HOME/.claude.json")" "projects should be left empty"
+}
+
+test_claude_json_remove_missing_project_with_only_settings() {
+    # A deleted folder that left only a ~/.claude.json entry can be cleaned up with --remove
+    local gone="$TEST_DIR/gone-proj"
+    write_claude_json "/keep/first" "$gone"
+
+    local output status=0
+    output=$("$SCRIPT" --remove "$gone" -f 2>&1 </dev/null) || status=$?
+
+    if [[ $status -ne 0 ]]; then
+        echo "  --remove should accept a path that has ~/.claude.json settings (status: $status)"
+        echo "  Output: $output"
+        return 1
+    fi
+    local actual
+    actual=$(cat "$HOME/.claude.json")
+    write_claude_json "/keep/first"
+    assert_eq "$actual" "$(cat "$HOME/.claude.json")" "The entry should be removed"
+}
+
+test_claude_json_previews_show_count() {
+    # The move and remove previews show how many ~/.claude.json entries will change
+    create_mock_project "$TEST_DIR/src-proj"
+    local src
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    write_claude_json "$src" "$src/web"
+
+    local move_out remove_out
+    move_out=$("$SCRIPT" "$src" "$TEST_DIR/dest-proj" --dry-run 2>&1 </dev/null) || true
+    remove_out=$("$SCRIPT" --remove "$src" --dry-run 2>&1 </dev/null) || true
+
+    if ! echo "$move_out" | grep -qF -- "Claude Code project settings (~/.claude.json) to update: 2" \
+        || ! echo "$remove_out" | grep -qF -- "Claude Code project settings (~/.claude.json) to DELETE: 2"; then
+        echo "  Expected the ~/.claude.json entry count in both previews"
+        echo "  Move:   $move_out"
+        echo "  Remove: $remove_out"
+        return 1
+    fi
+}
+
 test_here_mode() {
     # Create source project
     create_mock_project "$TEST_DIR/source-for-here"
@@ -1189,6 +1363,23 @@ test_desktop_verify_ignores_ssh_record_without_sshconfig() {
     fi
 }
 
+test_claude_json_info_shows_count() {
+    # --info shows how many ~/.claude.json entries the project has
+    create_mock_project "$TEST_DIR/info-project"
+    local abs
+    abs=$(cd "$TEST_DIR/info-project" && pwd)
+    write_claude_json "$abs" "$abs/web"
+
+    local output
+    output=$("$SCRIPT" --info "$abs" 2>&1) || true
+
+    if ! echo "$output" | grep -qF -- "Claude Code project settings (~/.claude.json): 2"; then
+        echo "  Expected the ~/.claude.json entry count"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_info_basic() {
     # Create a project
     create_mock_project "$TEST_DIR/info-project"
@@ -1298,6 +1489,22 @@ test_desktop_fix_updates_records_left_behind() {
     local expected
     expected=$(create_desktop_record "$dest")
     assert_eq "$(cat "$record")" "$(cat "$expected")" "Desktop record should point to the new path"
+}
+
+test_claude_json_fix_renames_entry_left_behind() {
+    # When only the ~/.claude.json entry still has the old path (e.g. the folder was
+    # moved by an older clamp), --fix --from/--to renames it
+    create_mock_project "$TEST_DIR/new-proj"
+    local new old="$TEST_DIR/old-proj"
+    new=$(cd "$TEST_DIR/new-proj" && pwd)
+    write_claude_json "$old"
+
+    "$SCRIPT" --fix --from "$old" --to "$new" -f >/dev/null 2>&1 </dev/null || true
+
+    local actual
+    actual=$(cat "$HOME/.claude.json")
+    write_claude_json "$new"
+    assert_eq "$actual" "$(cat "$HOME/.claude.json")" "The entry should be renamed to the new path"
 }
 
 test_fix_auto_detect() {
@@ -1873,6 +2080,28 @@ test_win_remove_path_with_missing_drive_folder() {
     fi
 }
 
+test_win_claude_json_move_renames_both_key_forms() {
+    # On Windows ~/.claude.json has keys as D:/foo and as D:\\foo; both are renamed,
+    # each keeping its own form
+    if [[ ! "$(uname -s)" =~ ^(MINGW|MSYS) ]]; then
+        log_skip "Drive-letter paths need Git Bash"
+        return 0
+    fi
+    create_mock_windows_project "$TEST_DIR/source-proj"
+    PATH_ENCODING="windows"
+    local src dest
+    src=$(get_absolute_path "$TEST_DIR/source-proj")      # C:/Users/.../source-proj
+    dest=$(get_absolute_path "$TEST_DIR/dest-proj")
+    write_claude_json "$src" "$(to_history_form "$src")" "$src/web"
+
+    "$SCRIPT" --encoding windows "$src" "$dest" -f >/dev/null 2>&1 </dev/null || true
+
+    local actual
+    actual=$(cat "$HOME/.claude.json")
+    write_claude_json "$dest" "$(to_history_form "$dest")" "$dest/web"
+    assert_eq "$actual" "$(cat "$HOME/.claude.json")" "Both key forms should be renamed"
+}
+
 test_win_move_basic() {
     create_mock_windows_project "$TEST_DIR/source-proj"
 
@@ -2117,6 +2346,14 @@ main() {
         test_desktop_move_preview_shows_count
         test_desktop_remove_preview_shows_count
         test_remove_missing_path_under_root_is_resolved_cleanly
+        test_claude_json_move_renames_project_key
+        test_claude_json_move_subfolders_only
+        test_claude_json_move_keeps_existing_target
+        test_claude_json_move_backs_up_file
+        test_claude_json_remove_deletes_entries
+        test_claude_json_remove_last_remaining_entry
+        test_claude_json_remove_missing_project_with_only_settings
+        test_claude_json_previews_show_count
         test_here_mode
         test_parents_flag
         test_parents_flag_not_set
@@ -2131,12 +2368,14 @@ main() {
         test_desktop_list_shows_record_count
         test_desktop_info_shows_record_count
         test_desktop_verify_ignores_ssh_record_without_sshconfig
+        test_claude_json_info_shows_count
         test_info_basic
         test_info_shows_session_dates
         test_fix_explicit
         test_fix_to_session_only_project
         test_fix_to_without_history_file
         test_desktop_fix_updates_records_left_behind
+        test_claude_json_fix_renames_entry_left_behind
         test_fix_auto_detect
         test_fix_auto_names_session_only_project
         test_fix_auto_ignores_remote_session
@@ -2184,6 +2423,7 @@ main() {
         test_win_remove_missing_project
         test_win_desktop_move_rewrites_record
         test_win_remove_path_with_missing_drive_folder
+        test_win_claude_json_move_renames_both_key_forms
         test_win_move_basic
         test_win_move_rewrites_all_path_forms
         test_win_fix_explicit

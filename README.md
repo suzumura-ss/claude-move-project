@@ -202,6 +202,17 @@ Claude Code stores project data in three locations:
 
 This script handles all three, ensuring your session history follows your project.
 
+### ⚙️ Per-project Settings (`~/.claude.json`)
+
+Claude Code keeps per-project settings in `~/.claude.json` under `"projects"`, keyed by the project path:
+whether the folder is trusted (`hasTrustDialogAccepted`), `allowedTools`, enabled/disabled MCP servers, and more.
+clamp renames the project's entries (and those of folders below it) on move / `--here` / `--fix`,
+so you don't have to trust the folder again, and deletes them on `--remove`.
+
+- Only these entries are edited; the rest of the file is left byte-for-byte as it was. A copy is saved as `~/.claude.json.backup.<timestamp>` first (skipped with `--no-backup`).
+- If the new path already has an entry, it is kept and the old one is left as is (with a warning).
+- A running Claude Code (CLI or Desktop) may write its in-memory copy of `~/.claude.json` back and undo the change. Run clamp while Claude Code is not running, or check afterwards that `clamp --info <new-path>` still shows the settings ("Claude Code project settings (~/.claude.json): N" with N > 0).
+
 ### 🖥️ Claude Desktop Session Records
 
 The Claude Desktop app (Windows and macOS) keeps one record per Code-tab session

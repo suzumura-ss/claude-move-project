@@ -12,7 +12,7 @@
 
 set -euo pipefail
 
-VERSION="1.5.1"
+VERSION="1.6.0"
 CLAUDE_DIR="$HOME/.claude"
 PROJECTS_DIR="$CLAUDE_DIR/projects"
 HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
@@ -54,6 +54,7 @@ FIX_TO=""
 FIX_APPLIED=false
 PROJECT_MISSING=false  # --remove: the project folder no longer exists
 DESKTOP_BACKUP_DIR=""  # backup of Claude Desktop records made in this run
+CLAUDE_JSON_BACKUP=""  # backup of ~/.claude.json made in this run
 PATH_ENCODING=""  # posix | windows; set via --encoding, else detected in main()
 
 log_info() {
@@ -487,6 +488,154 @@ _desktop_remove_records() {
         [[ -n "$f" ]] && rm -f "$f"
     done <<< "$records"
     log_success "Removed Claude Desktop session records"
+}
+
+# ----------------------------------------------------------------------------
+# ~/.claude.json "projects" entries
+#
+# Claude Code keeps per-project settings (hasTrustDialogAccepted, allowedTools,
+# MCP server choices, ...) in ~/.claude.json under "projects", keyed by the
+# project path. It writes the file with JSON.stringify(..., null, 2), so each
+# entry starts on a line `    "<path>": {` inside `  "projects": {`.
+# On Windows the key is D:/foo or D:\\foo (both forms occur); keys such as
+# "ssh:..." belong to SSH sessions and never match a local path.
+# The file is edited line by line with awk (no jq/python dependency).
+# ----------------------------------------------------------------------------
+
+claude_json_file() {
+    echo "$HOME/.claude.json"
+}
+
+# Run the awk editor on ~/.claude.json for the entries of <old_fs> (the path or a
+# folder below it). CJ_MODE: list (print matching keys) | rename (to <new_fs>) |
+# remove. The edited file goes to stdout; "renamed=N skipped=M removed=K" to stderr.
+_claude_json_awk() {
+    local mode="$1" old_fs="$2" new_fs="${3:-}"
+    local old2="" new2=""
+    if [[ "$PATH_ENCODING" == "windows" ]]; then
+        old2=$(to_history_form "$old_fs")
+        [[ -n "$new_fs" ]] && new2=$(to_history_form "$new_fs")
+    fi
+    CJ_MODE="$mode" CJ_OLD1="$old_fs" CJ_NEW1="$new_fs" CJ_OLD2="$old2" CJ_NEW2="$new2" \
+    awk '
+        function key_of(line,   s, p) {
+            s = substr(line, 6); p = index(s, "\": {")
+            return substr(s, 1, p - 1)
+        }
+        function form_of(key,   i) {
+            for (i = 1; i <= nf; i++)
+                if (key == old[i] || index(key, old[i] sep[i]) == 1) return i
+            return 0
+        }
+        BEGIN {
+            mode = ENVIRON["CJ_MODE"]; nf = 0
+            if (ENVIRON["CJ_OLD1"] != "") { nf++; old[nf] = ENVIRON["CJ_OLD1"]; new[nf] = ENVIRON["CJ_NEW1"]; sep[nf] = "/" }
+            if (ENVIRON["CJ_OLD2"] != "") { nf++; old[nf] = ENVIRON["CJ_OLD2"]; new[nf] = ENVIRON["CJ_NEW2"]; sep[nf] = "\\\\" }
+        }
+        FNR == 1 { pass++; inproj = 0 }
+        {
+            is_key = 0
+            if ($0 ~ /^  "projects": \{/) inproj = 1
+            else if (inproj && $0 ~ /^  \}/) inproj = 0
+            else if (inproj && $0 ~ /^    ".*": \{/) is_key = 1
+        }
+        pass == 1 { if (is_key) keys[key_of($0)] = 1; next }
+        skipping {
+            # inside an entry being removed: drop lines up to its closing brace
+            if ($0 ~ /^    \},?$/) { skipping = 0; if ($0 !~ /,$/) drop_comma() }
+            next
+        }
+        {
+            if (is_key && (i = form_of(key = key_of($0))) && mode == "remove") {
+                removed++
+                if ($0 ~ /\{\},?$/) { if ($0 !~ /,$/) drop_comma() }   # "{}" on one line
+                else skipping = 1
+                next
+            }
+            if (is_key && (i = form_of(key = key_of($0)))) {
+                if (mode == "list") { print key; next }
+                if (mode == "rename") {
+                    newkey = new[i] substr(key, length(old[i]) + 1)
+                    if (newkey in keys) { skipped++ }
+                    else { $0 = "    \"" newkey "\"" substr($0, length(key) + 7); renamed++ }
+                }
+            }
+            if (mode != "list") {
+                out[++n] = $0
+                if (inproj && ($0 ~ /^    \},$/ || (is_key && $0 ~ /\{\},$/))) lastend = n
+            }
+        }
+        # The removed entry was the last one: the entry before it loses its comma
+        function drop_comma() { if (lastend) { sub(/,$/, "", out[lastend]); lastend = 0 } }
+        END {
+            for (j = 1; j <= n; j++) printf "%s%s", out[j], (j < n ? "\n" : "")
+            if (mode != "list") printf "renamed=%d skipped=%d removed=%d\n", renamed, skipped, removed > "/dev/stderr"
+        }
+    ' "$(claude_json_file)" "$(claude_json_file)"
+}
+
+# Copy ~/.claude.json to ~/.claude.json.backup.<timestamp> (once per run;
+# skipped with --no-backup). It may hold account data, so permissions are kept.
+_claude_json_backup() {
+    [[ "$BACKUP" == true && -z "$CLAUDE_JSON_BACKUP" ]] || return 0
+    CLAUDE_JSON_BACKUP="$(claude_json_file).backup.$(date +%Y%m%d-%H%M%S)"
+    cp -p "$(claude_json_file)" "$CLAUDE_JSON_BACKUP"
+    log_success "Created backup: $CLAUDE_JSON_BACKUP"
+}
+
+# Write the edited copy <tmp> over ~/.claude.json (after a backup) and delete it.
+# The original's trailing newline, if any, is kept; writing in place keeps the
+# file's permissions.
+_claude_json_replace() {
+    local tmp="$1" file
+    file=$(claude_json_file)
+    [[ -n "$(tail -c 1 "$file")" ]] || echo >> "$tmp"
+    _claude_json_backup
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+}
+
+# Keys of ~/.claude.json "projects" entries for <fs_path> or a folder below it.
+_claude_json_keys_for() {
+    [[ -f "$(claude_json_file)" ]] || return 0
+    _claude_json_awk list "$1"
+}
+
+# Number of ~/.claude.json entries for <fs_path> or a folder below it.
+_claude_json_count() {
+    _claude_json_keys_for "$1" | grep -c . || true
+}
+
+# Remove the ~/.claude.json entries of <fs_path> (and folders below it).
+_claude_json_remove() {
+    local fs_path="$1" file tmp
+    file=$(claude_json_file)
+    [[ -f "$file" && -n "$(_claude_json_keys_for "$fs_path")" ]] || return 0
+    tmp="$file.clamp.$$"
+    _claude_json_awk remove "$fs_path" > "$tmp" 2>/dev/null
+    _claude_json_replace "$tmp"
+    log_success "Removed the project's Claude Code settings from ~/.claude.json"
+}
+
+# Rename the ~/.claude.json entries of <old_fs> (and folders below it) to <new_fs>.
+_claude_json_rename() {
+    local old_fs="$1" new_fs="$2" file tmp stat
+    file=$(claude_json_file)
+    [[ -f "$file" && -n "$(_claude_json_keys_for "$old_fs")" ]] || return 0
+    tmp="$file.clamp.$$"
+    _claude_json_awk rename "$old_fs" "$new_fs" > "$tmp" 2> "$tmp.stat"
+    stat=$(cat "$tmp.stat")
+    local renamed="${stat#renamed=}" skipped="${stat#*skipped=}"
+    renamed="${renamed%% *}"
+    skipped="${skipped%% *}"
+    if [[ "$renamed" -gt 0 ]]; then
+        _claude_json_replace "$tmp"
+        log_success "Updated $renamed Claude Code project setting(s) in ~/.claude.json"
+    fi
+    rm -f "$tmp" "$tmp.stat"   # (already gone when it was written)
+    if [[ "$skipped" -gt 0 ]]; then
+        log_warn "$new_fs already has settings in ~/.claude.json; kept them and left those of $old_fs as is."
+    fi
 }
 
 # Rollback on failure
@@ -934,7 +1083,8 @@ validate_remove() {
     # A missing folder is only accepted when it left Claude Code data behind
     if [[ "$PROJECT_MISSING" == true ]]; then
         if [[ ! -d "$PROJECTS_DIR/$OLD_ENCODED" && $(_count_history_entries "$SOURCE_ABS") -eq 0 \
-            && -z "$(_desktop_records_for "$SOURCE_ABS")" ]]; then
+            && -z "$(_desktop_records_for "$SOURCE_ABS")" \
+            && -z "$(_claude_json_keys_for "$SOURCE_ABS")" ]]; then
             log_error "Source directory does not exist: $SOURCE"
             log_error "No Claude Code data found for: $SOURCE_ABS"
             exit 1
@@ -1156,6 +1306,13 @@ show_preview_move() {
         echo ""
     fi
 
+    local settings_count
+    settings_count=$(_claude_json_count "$SOURCE_ABS")
+    if [[ $settings_count -gt 0 ]]; then
+        echo "Claude Code project settings (~/.claude.json) to update: $settings_count"
+        echo ""
+    fi
+
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
         echo "Backup will be created at:"
         echo "  $HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
@@ -1209,6 +1366,11 @@ show_preview_remove() {
     desktop_count=$(_desktop_records_count_under "$SOURCE_ABS")
     if [[ $desktop_count -gt 0 ]]; then
         echo "Claude Desktop session records to DELETE: $desktop_count"
+    fi
+    local settings_count
+    settings_count=$(_claude_json_count "$SOURCE_ABS")
+    if [[ $settings_count -gt 0 ]]; then
+        echo "Claude Code project settings (~/.claude.json) to DELETE: $settings_count"
     fi
     echo ""
 
@@ -1415,6 +1577,9 @@ execute_move() {
     # Step 6: Rewrite Claude Desktop session records
     _desktop_rewrite_records "$SOURCE_ABS" "$DEST_ABS"
 
+    # Step 7: Rename the project's settings in ~/.claude.json
+    _claude_json_rename "$SOURCE_ABS" "$DEST_ABS"
+
     echo ""
     log_success "Migration complete!"
     echo ""
@@ -1453,6 +1618,9 @@ execute_remove() {
 
     # Step 3b: Delete Claude Desktop session records
     _desktop_remove_records "$SOURCE_ABS"
+
+    # Step 3c: Delete the project's settings in ~/.claude.json
+    _claude_json_remove "$SOURCE_ABS"
 
     # Step 4: Delete project folder (unless it is already gone)
     if [[ "$PROJECT_MISSING" != true ]]; then
@@ -2191,6 +2359,11 @@ execute_info() {
         echo "History entries: (history file not found)"
     fi
 
+    # Per-project settings in ~/.claude.json (trust, allowed tools, MCP servers)
+    if [[ -f "$(claude_json_file)" ]]; then
+        echo "Claude Code project settings (~/.claude.json): $(_claude_json_count "$SOURCE_ABS")"
+    fi
+
     # Claude Desktop session records (only where the app keeps them)
     if [[ -n "$(desktop_sessions_dir)" ]]; then
         echo "Claude Desktop sessions: $(_desktop_record_count "$SOURCE_ABS")"
@@ -2268,6 +2441,14 @@ execute_fix_explicit() {
         changes=1
     fi
 
+    # Check ~/.claude.json project settings
+    local settings_count
+    settings_count=$(_claude_json_count "$old_path")
+    if [[ $settings_count -gt 0 ]]; then
+        echo "Claude Code project settings (~/.claude.json) to update: $settings_count"
+        changes=1
+    fi
+
     if [[ $changes -eq 0 ]]; then
         log_info "Nothing to fix — references already correct"
         return 0
@@ -2321,6 +2502,7 @@ execute_fix_explicit() {
     fi
 
     _desktop_rewrite_records "$old_path" "$new_path"
+    _claude_json_rename "$old_path" "$new_path"
 
     echo ""
     FIX_APPLIED=true
