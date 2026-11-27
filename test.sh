@@ -181,7 +181,7 @@ create_broken_project_with_two_matches() {
 # whose path fields point at <cwd> (filesystem form). Prints the record path.
 create_desktop_record() {
     local cwd="$1"
-    local kind="${2:-local}"   # local | ssh
+    local kind="${2:-local}"   # local | ssh | ssh-transcript-only
     local hist sep="/"
     hist=$(to_history_form "$cwd")
     [[ "$PATH_ENCODING" == "windows" ]] && sep='\\'   # JSON-escaped backslash
@@ -189,7 +189,9 @@ create_desktop_record() {
     mkdir -p "$dir"
     local file="$dir/local_$(printf '%04d' $RANDOM)-$(date +%s%N).json"
     local ssh=""
-    [[ "$kind" == "ssh" ]] && ssh=',"sshConfig":{"host":"example"}'
+    [[ "$kind" == "ssh" ]] && ssh=',"sshConfig":{"host":"example"},"sshRemoteTranscriptPath":"/home/remote/t.jsonl"'
+    # Some SSH records written by the app have no sshConfig, only the remote transcript path
+    [[ "$kind" == "ssh-transcript-only" ]] && ssh=',"sshRemoteTranscriptPath":"/home/remote/t.jsonl"'
     printf '{"sessionId":"local_x","cliSessionId":"session1","cwd":"%s","originCwd":"%s","gitAnchors":[{"gitRoot":"%s","commonDir":"%s"}],"folderPlace":{"cwd":"%s","realPath":"%s"},"writtenBranches":["%s\\u0000main"],"title":"t"%s}' \
         "$hist" "$hist" "$hist" "$hist${sep}.git" "$hist" "$hist" "$hist" "$ssh" > "$file"
     echo "$file"
@@ -1171,6 +1173,22 @@ test_desktop_info_shows_record_count() {
     fi
 }
 
+test_desktop_verify_ignores_ssh_record_without_sshconfig() {
+    # An SSH record that has only sshRemoteTranscriptPath (no sshConfig) is still an SSH
+    # session: its remote cwd is not reported as a broken local project
+    create_mock_project "$TEST_DIR/real-project"
+    create_desktop_record "/home/remote/app" ssh-transcript-only >/dev/null
+
+    local output
+    output=$("$SCRIPT" --verify 2>&1) || true
+
+    if echo "$output" | grep -qF -- "/home/remote/app"; then
+        echo "  SSH record's remote cwd must not be reported"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
 test_info_basic() {
     # Create a project
     create_mock_project "$TEST_DIR/info-project"
@@ -2112,6 +2130,7 @@ main() {
         test_desktop_verify_reports_missing_project
         test_desktop_list_shows_record_count
         test_desktop_info_shows_record_count
+        test_desktop_verify_ignores_ssh_record_without_sshconfig
         test_info_basic
         test_info_shows_session_dates
         test_fix_explicit

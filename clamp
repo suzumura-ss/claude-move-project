@@ -12,7 +12,7 @@
 
 set -euo pipefail
 
-VERSION="1.5.0"
+VERSION="1.5.1"
 CLAUDE_DIR="$HOME/.claude"
 PROJECTS_DIR="$CLAUDE_DIR/projects"
 HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
@@ -346,10 +346,16 @@ rewrite_paths_in_session_jsonls() {
 # claude-code-sessions/<id>/<id>/local_<uuid>.json (one line, no newline).
 # Path fields (cwd, originCwd, gitAnchors[].gitRoot/commonDir,
 # folderPlace.cwd/realPath, writtenBranches "<path>\u0000<branch>") hold the
-# project path in history form. Records with "sshConfig" belong to SSH
-# sessions of a remote machine and are never touched.
+# project path in history form. Records of SSH sessions (sshConfig or
+# sshRemoteTranscriptPath) belong to a remote machine and are never touched.
 # This is the app's internal, undocumented format.
 # ----------------------------------------------------------------------------
+
+# True for a record of an SSH session (a remote machine's project). The app
+# writes sshConfig and/or sshRemoteTranscriptPath; some records have only the latter.
+_is_desktop_ssh_record() {
+    grep -qF -e '"sshConfig"' -e '"sshRemoteTranscriptPath"' -- "$1"
+}
 
 # Folder holding the desktop records ("" when there is none on this platform).
 # CLAMP_DESKTOP_SESSIONS_DIR overrides it (used by tests).
@@ -393,7 +399,7 @@ _desktop_records_for() {
     local f
     while IFS= read -r f; do
         [[ -n "$f" ]] || continue
-        grep -qF -- '"sshConfig"' "$f" && continue
+        _is_desktop_ssh_record "$f" && continue
         if grep -qF -- "\"cwd\":\"$hist\"" "$f" || grep -qF -- "\"cwd\":\"$hist$sep" "$f"; then
             echo "$f"
         fi
@@ -442,7 +448,7 @@ _desktop_record_count() {
     hist=$(to_history_form "$1")
     find "$dir" -name 'local_*.json' -type f -exec grep -lF -- "\"cwd\":\"$hist\"" {} + 2>/dev/null | \
         while IFS= read -r f; do
-            grep -qF -- '"sshConfig"' "$f" || echo "$f"
+            _is_desktop_ssh_record "$f" || echo "$f"
         done | grep -c . || true
 }
 
@@ -1747,7 +1753,7 @@ _extract_desktop_projects() {
     [[ -n "$dir" && -d "$dir" ]] || return 0
     while IFS= read -r f; do
         [[ -n "$f" ]] || continue
-        grep -qF -- '"sshConfig"' "$f" && continue
+        _is_desktop_ssh_record "$f" && continue
         cwd=$(grep -o -m 1 '"cwd":"[^"]*"' "$f" | head -1) || true
         [[ -n "$cwd" ]] || continue
         _cwd_field_to_path "$cwd"
