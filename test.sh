@@ -223,6 +223,17 @@ write_claude_json() {
     printf '%s' "$out" > "$HOME/.claude.json"
 }
 
+# Pre-create "<base>.<timestamp>" for the next few seconds, as if an earlier run
+# in the same second had already made those backups. Prints the names.
+plant_backups_for_next_seconds() {
+    local base="$1" i name
+    for i in 0 1 2 3 4 5; do
+        name="$base.$(date -d "+$i seconds" +%Y%m%d-%H%M%S 2>/dev/null || date -v+${i}S +%Y%m%d-%H%M%S)"
+        echo "earlier backup" > "$name"
+        echo "$name"
+    done
+}
+
 # Assert file exists
 assert_exists() {
     local path="$1"
@@ -1136,6 +1147,56 @@ test_claude_json_previews_show_count() {
         echo "  Expected the ~/.claude.json entry count in both previews"
         echo "  Move:   $move_out"
         echo "  Remove: $remove_out"
+        return 1
+    fi
+}
+
+test_backups_do_not_overwrite_same_second() {
+    # A backup made in the same second as an earlier one gets its own name instead of
+    # overwriting it (history.jsonl and ~/.claude.json)
+    create_mock_project "$TEST_DIR/src-proj"
+    local src planted
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    write_claude_json "$src"
+    planted=$( { plant_backups_for_next_seconds "$MOCK_CLAUDE_DIR/history.jsonl.backup"
+                 plant_backups_for_next_seconds "$HOME/.claude.json.backup"; } )
+
+    "$SCRIPT" "$src" "$TEST_DIR/dest-proj" -f >/dev/null 2>&1 </dev/null || true
+
+    local f
+    while IFS= read -r f; do
+        if [[ "$(cat "$f")" != "earlier backup" ]]; then
+            echo "  Earlier backup was overwritten: $f"
+            return 1
+        fi
+    done <<< "$planted"
+    local history_backups claude_json_backups
+    history_backups=$(ls "$MOCK_CLAUDE_DIR"/history.jsonl.backup.* | wc -l | tr -d ' ')
+    claude_json_backups=$(ls "$HOME"/.claude.json.backup.* | wc -l | tr -d ' ')
+    assert_eq "$history_backups" "7" "A new history.jsonl backup should be added" || return 1
+    assert_eq "$claude_json_backups" "7" "A new ~/.claude.json backup should be added"
+}
+
+test_desktop_backup_does_not_mix_into_earlier_backup() {
+    # The desktop-record backup folder of an earlier run in the same second is not reused
+    create_mock_project "$TEST_DIR/src-proj"
+    local src record planted
+    src=$(cd "$TEST_DIR/src-proj" && pwd)
+    record=$(create_desktop_record "$src")
+    planted=$(plant_backups_for_next_seconds "$MOCK_CLAUDE_DIR/desktop-sessions.backup")
+    local f
+    while IFS= read -r f; do rm -f "$f"; mkdir -p "$f"; done <<< "$planted"
+
+    "$SCRIPT" "$src" "$TEST_DIR/dest-proj" -f >/dev/null 2>&1 </dev/null || true
+
+    while IFS= read -r f; do
+        if [[ -n "$(ls -A "$f")" ]]; then
+            echo "  Records were copied into an earlier backup: $f"
+            return 1
+        fi
+    done <<< "$planted"
+    if [[ -z "$(find "$MOCK_CLAUDE_DIR" -path '*desktop-sessions.backup.*' -name "$(basename "$record")")" ]]; then
+        echo "  Expected the record in a new backup folder"
         return 1
     fi
 }
@@ -2354,6 +2415,8 @@ main() {
         test_claude_json_remove_last_remaining_entry
         test_claude_json_remove_missing_project_with_only_settings
         test_claude_json_previews_show_count
+        test_backups_do_not_overwrite_same_second
+        test_desktop_backup_does_not_mix_into_earlier_backup
         test_here_mode
         test_parents_flag
         test_parents_flag_not_set

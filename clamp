@@ -12,7 +12,7 @@
 
 set -euo pipefail
 
-VERSION="1.6.0"
+VERSION="1.6.1"
 CLAUDE_DIR="$HOME/.claude"
 PROJECTS_DIR="$CLAUDE_DIR/projects"
 HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
@@ -424,7 +424,7 @@ _desktop_backup_records() {
     local dir f rel
     dir=$(desktop_sessions_dir)
     if [[ -z "$DESKTOP_BACKUP_DIR" ]]; then
-        DESKTOP_BACKUP_DIR="$CLAUDE_DIR/desktop-sessions.backup.$(date +%Y%m%d-%H%M%S)"
+        DESKTOP_BACKUP_DIR=$(_unique_backup_path "$CLAUDE_DIR/desktop-sessions.backup.$(date +%Y%m%d-%H%M%S)")
     fi
     while IFS= read -r f; do
         [[ -n "$f" ]] || continue
@@ -578,7 +578,7 @@ _claude_json_awk() {
 # skipped with --no-backup). It may hold account data, so permissions are kept.
 _claude_json_backup() {
     [[ "$BACKUP" == true && -z "$CLAUDE_JSON_BACKUP" ]] || return 0
-    CLAUDE_JSON_BACKUP="$(claude_json_file).backup.$(date +%Y%m%d-%H%M%S)"
+    CLAUDE_JSON_BACKUP=$(_unique_backup_path "$(claude_json_file).backup.$(date +%Y%m%d-%H%M%S)")
     cp -p "$(claude_json_file)" "$CLAUDE_JSON_BACKUP"
     log_success "Created backup: $CLAUDE_JSON_BACKUP"
 }
@@ -636,6 +636,18 @@ _claude_json_rename() {
     if [[ "$skipped" -gt 0 ]]; then
         log_warn "$new_fs already has settings in ~/.claude.json; kept them and left those of $old_fs as is."
     fi
+}
+
+# <base> if nothing exists there yet, else the first free <base>.1, <base>.2, ...
+# Backups are named by the second, so two runs in the same second must not
+# overwrite the earlier backup.
+_unique_backup_path() {
+    local base="$1" path="$1" i=0
+    while [[ -e "$path" ]]; do
+        i=$((i + 1))
+        path="$base.$i"
+    done
+    echo "$path"
 }
 
 # Rollback on failure
@@ -1315,7 +1327,7 @@ show_preview_move() {
 
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
         echo "Backup will be created at:"
-        echo "  $HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
+        echo "  $(_unique_backup_path "$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)")"
         echo ""
     fi
 }
@@ -1472,7 +1484,7 @@ show_preview_unpack() {
 
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
         echo "Backup will be created at:"
-        echo "  $HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
+        echo "  $(_unique_backup_path "$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)")"
         echo ""
     fi
 
@@ -1541,7 +1553,7 @@ execute_move() {
 
     # Step 1: Backup history.jsonl
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
-        BACKUP_FILE="$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
+        BACKUP_FILE=$(_unique_backup_path "$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)")
         cp "$HISTORY_FILE" "$BACKUP_FILE"
         log_success "Created backup: $BACKUP_FILE"
     fi
@@ -1594,7 +1606,7 @@ execute_remove() {
 
     # Step 1: Backup history.jsonl (for potential recovery)
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
-        BACKUP_FILE="$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
+        BACKUP_FILE=$(_unique_backup_path "$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)")
         cp "$HISTORY_FILE" "$BACKUP_FILE"
         log_success "Created backup: $BACKUP_FILE"
     fi
@@ -1742,7 +1754,7 @@ execute_unpack() {
 
     # Step 3: Backup history.jsonl
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
-        BACKUP_FILE="$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
+        BACKUP_FILE=$(_unique_backup_path "$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)")
         cp "$HISTORY_FILE" "$BACKUP_FILE"
         log_success "Created backup: $BACKUP_FILE"
     fi
@@ -2473,7 +2485,7 @@ execute_fix_explicit() {
 
     # Backup
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
-        BACKUP_FILE="$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
+        BACKUP_FILE=$(_unique_backup_path "$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)")
         cp "$HISTORY_FILE" "$BACKUP_FILE"
         log_success "Created backup: $BACKUP_FILE"
     fi
